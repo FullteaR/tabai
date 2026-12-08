@@ -1,5 +1,8 @@
 # CLAUDE.md
 
+If you see the diffs between actual code v.s. document or markdown, then always trust the code.
+Explain the diff to human, and update the document. Truth of source is code.
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Overview
