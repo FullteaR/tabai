@@ -8,38 +8,28 @@ _BLOCK = 256
 # Scoped optional distributed multiplier; unset on the ordinary single-GPU path.
 _distributed_multiplier = ContextVar("tabai_distributed_multiplier", default=None)
 
-# Mul dispatch.  For operands whose per-column work la*lb is at most this many
-# limb-pairs, an all-GPU schoolbook kernel (base-2^16 column sums fed into the
-# shared carry-resolution pipeline) beats the transform: it has no plan/malloc
-# overhead and no GPU->CPU->GPU roundtrip.  Above the threshold the O(n^2) column
-# work loses to the NTT's O(n log n) and we switch to _mul_ntt.
-#
-# Tuned by sweep on an RTX 3090: for balanced (square) operands — the worst case
-# for schoolbook at a fixed la*lb, since they maximise the longest column loop —
-# the schoolbook/NTT crossover is L ~= 6016 limbs.  Below it schoolbook wins
-# (~1.75x at L=3072); asymmetric operands of equal work win by more, so la*lb is
-# a conservative routing metric.  isqrt(threshold) == 6016 exactly.  (It rose
-# from 5120 when the float transform was replaced by the NTT: the NTT's
-# forward-transform floor is a touch higher, so schoolbook stays ahead further.)
-_MUL_SCHOOLBOOK_MAX_WORK = 6016 * 6016  # la*lb limb-pairs (36_192_256)
+# Mul dispatch.  The schoolbook kernel does la*lb work, the NTT's cost depends only
+# on la+lb.  Schoolbook wins when either
+#   * la*lb is at most _MUL_SCHOOLBOOK_MAX_WORK (decides balanced operands), or
+#   * the shorter operand has at most _MUL_SCHOOLBOOK_MAX_SHORT limbs: a long
+#     operand makes the NTT expensive however short the other one is.
+# Both depend on the GPU; re-tune them with a sweep when either kernel changes.
+_MUL_SCHOOLBOOK_MAX_WORK = 6016 * 6016
+_MUL_SCHOOLBOOK_MAX_SHORT = 1024
 
-# divmod's reciprocal step. Below this size, computing floor(2^p / b) with
-# Python's int // is faster than running ~log2(p/53) GPU NTT mul iterations.
-# Above it, the CPU step dominates the whole divmod and the GPU Newton path wins.
-# The threshold sits at the empirical crossover (~164 Kbit) for a/b with b≈a/2.
-# It dropped from 12288 after the faster mul (schoolbook + squaring) and the
-# leaner Newton ramp made the GPU path win from ~5120 limbs up (a swept crossover
-# where cpu// and Newton tie; Newton wins outright by 5632).
-_DIV_NEWTON_THRESHOLD_LIMBS = 5120  # ~164 Kbits
+# Dividends up to this many limbs are divided by Python's int on the host; larger
+# ones use the GPU Newton reciprocal.  Re-tune with a sweep when either side
+# changes: the crossover depends on the GPU, the host CPU and the Python version.
+_DIV_NEWTON_THRESHOLD_LIMBS = 2560
 
-# In the Newton ramp, each step's approximation carries a couple of leading zero
-# limbs on top.  Below this working width we drop them with a *deterministic*
-# top-slice (no host sync): a stray zero limb makes the next small mul only
-# marginally wider, and skipping ~log2(p/64) find_last_nonzero D2H syncs is the
-# larger saving.  At or above it we _trim instead — there the extra limb can
-# push the (now large) next mul past a transform-length power-of-two boundary
-# and double its cost, which dwarfs the single sync the trim spends.  Swept.
-_NEWTON_RAMP_TRIM_LIMBS = 40000
+# The Newton iteration starts from a host-computed reciprocal of at most this many
+# bits.  Host division at this size costs a few tenths of a millisecond, less than
+# the GPU steps (two multiplications each) it replaces.
+_DIV_SEED_BITS = 16384
+
+# A trimmed value that uses at most half of a buffer larger than this is copied
+# out, so a small result does not keep a huge allocation alive.
+_COMPACT_MIN_BYTES = 1 << 20
 
 _compute_states_kernel = cp.RawKernel(r'''
 extern "C" __global__
@@ -117,23 +107,34 @@ void propagate(int* states, const int* block_sums, int n, int bs)
 }
 ''', 'propagate')
 
+# Also reports where the result ends, which saves callers that trim it a kernel
+# launch: last_out[0] and last_out[1] receive the highest non-zero index within the
+# last and second-to-last block, or -1.  Two blocks, because the last one may hold
+# little more than an unused carry-out slot.
 _apply_carries_kernel = cp.RawKernel(r'''
 extern "C" __global__
-void apply_carries(unsigned int* result, const int* states, int n, int is_sub)
+void apply_carries(unsigned int* result, const int* states, int n, int is_sub,
+                   int* last_out)
 {
+    __shared__ int block_last;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx == 0 || idx > n) return;
+    int total = is_sub ? n : n + 1;  // add has a carry-out slot, always written
     if (idx < n) {
-        if (states[idx - 1] == 2) {
+        if (idx > 0 && states[idx - 1] == 2) {
             if (is_sub == 0) result[idx] += 1u;
             else result[idx] -= 1u;
         }
-    } else {
-        // idx == n: always write carry-out for add so result can be cp.empty
-        if (is_sub == 0) {
-            result[n] = (states[n - 1] == 2) ? 1u : 0u;
-        }
+    } else if (idx < total) {
+        result[n] = (states[n - 1] == 2) ? 1u : 0u;
     }
+
+    int from_end = (total - 1) / (int)blockDim.x - (int)blockIdx.x;
+    if (from_end > 1) return;
+    if (threadIdx.x == 0) block_last = -1;
+    __syncthreads();
+    if (idx < total && result[idx] != 0) atomicMax(&block_last, idx);
+    __syncthreads();
+    if (threadIdx.x == 0) last_out[from_end] = block_last;
 }
 ''', 'apply_carries')
 
@@ -141,10 +142,14 @@ _find_last_nonzero_kernel = cp.RawKernel(r'''
 extern "C" __global__
 void find_last_nonzero(const unsigned int* arr, int n, int* out)
 {
+    // Reduce within the block first: one global atomic per block, not per limb.
+    __shared__ int block_last;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n && arr[idx] != 0) {
-        atomicMax(out, idx);
-    }
+    if (threadIdx.x == 0) block_last = -1;
+    __syncthreads();
+    if (idx < n && arr[idx] != 0) atomicMax(&block_last, idx);
+    __syncthreads();
+    if (threadIdx.x == 0 && block_last >= 0) atomicMax(out, block_last);
 }
 ''', 'find_last_nonzero')
 
@@ -211,6 +216,95 @@ void shift_left(const unsigned int* src, int src_len,
 }
 ''', 'shift_left')
 
+# ---------------------------------------------------------------------------
+# Column sums -> limbs, shared by every multiplication path.
+#
+# Column sums overlap: each is wider than the distance between columns.  Cut them
+# into 32-bit pieces and let U_j be the sum of the pieces that land on limb j.
+# At most five pieces do, so U_j < 5 * 2^32, and the product equals the sum of two
+# ordinary limb arrays: lo32(U_j) and hi32(U_{j-1}).  One pass therefore replaces
+# repeated carry-propagation passes: it writes that sum and the same generate /
+# propagate / kill states as compute_states, and the add path's _scan and
+# apply_carries finish the job.
+# ---------------------------------------------------------------------------
+_EMIT_LIMB = r'''
+    unsigned long long s = (limb_sum(c, n_cols, j) & 0xFFFFFFFFULL)
+                         + (j > 0 ? limb_sum(c, n_cols, j - 1) >> 32 : 0ULL);
+    limbs[j] = (unsigned int)s;
+    states[j] = (s > 0xFFFFFFFFULL) ? 2 : ((s == 0xFFFFFFFFULL) ? 1 : 0);
+'''
+
+# NTT output: c[i] is a 64-bit column sum of weight 2^(16 i).
+_columns16_to_limbs_kernel = cp.RawKernel(r'''
+__device__ __forceinline__ unsigned long long col(
+    const unsigned long long* c, int n_cols, int i)
+{
+    return (i >= 0 && i < n_cols) ? c[i] : 0ULL;
+}
+__device__ __forceinline__ unsigned long long limb_sum(
+    const unsigned long long* c, int n_cols, int j)
+{
+    // Even columns are limb-aligned; odd ones start 16 bits into a limb, so a
+    // 64-bit odd column reaches two limbs up.
+    return (col(c, n_cols, 2 * j) & 0xFFFFFFFFULL)
+         + (col(c, n_cols, 2 * j - 2) >> 32)
+         + ((col(c, n_cols, 2 * j + 1) & 0xFFFFULL) << 16)
+         + ((col(c, n_cols, 2 * j - 1) >> 16) & 0xFFFFFFFFULL)
+         + (col(c, n_cols, 2 * j - 3) >> 48);
+}
+extern "C" __global__
+void columns16_to_limbs(const unsigned long long* __restrict__ c, int n_cols,
+                        unsigned int* __restrict__ limbs,
+                        int* __restrict__ states, int n_limbs)
+{
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n_limbs) return;
+''' + _EMIT_LIMB + '}', 'columns16_to_limbs')
+
+# Schoolbook output: column j has weight 2^(32 j) and is 96 bits wide, stored as
+# c[j] (low 64 bits) and c[n_cols + j] (high bits).
+_columns32_to_limbs_kernel = cp.RawKernel(r'''
+__device__ __forceinline__ unsigned long long limb_sum(
+    const unsigned long long* c, int n_cols, int j)
+{
+    return (j < n_cols ? c[j] & 0xFFFFFFFFULL : 0ULL)
+         + (j >= 1 ? c[j - 1] >> 32 : 0ULL)
+         + (j >= 2 ? c[(size_t)n_cols + j - 2] : 0ULL);
+}
+extern "C" __global__
+void columns32_to_limbs(const unsigned long long* __restrict__ c, int n_cols,
+                        unsigned int* __restrict__ limbs,
+                        int* __restrict__ states, int n_limbs)
+{
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n_limbs) return;
+''' + _EMIT_LIMB + '}', 'columns32_to_limbs')
+
+# All-GPU schoolbook multiply.  One thread computes one output column,
+# sum_{i+j=col} a[i]*b[j], in a 96-bit accumulator.
+_schoolbook_mul_kernel = cp.RawKernel(r'''
+extern "C" __global__
+void schoolbook_mul(
+    const unsigned int* __restrict__ a, int la,
+    const unsigned int* __restrict__ b, int lb,
+    unsigned long long* __restrict__ out, int n_cols)
+{
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n_cols) return;
+    int i_lo = max(0, col - (lb - 1));
+    int i_hi = min(col, la - 1);
+    unsigned long long lo = 0ULL;
+    unsigned int hi = 0u;
+    for (int i = i_lo; i <= i_hi; ++i) {
+        unsigned long long p = (unsigned long long)a[i] * b[col - i];
+        lo += p;
+        hi += (lo < p);
+    }
+    out[col] = lo;
+    out[(size_t)n_cols + col] = hi;
+}
+''', 'schoolbook_mul')
+
 # Fused add/sub kernel for n <= _BLOCK (single block fits in shared memory).
 # Replaces compute_states + block_scan + apply_carries + find_last_nonzero (4→1 launch).
 # Also writes the trim index to trim_out[0] so _trim's separate kernel is not needed.
@@ -220,120 +314,6 @@ void shift_left(const unsigned int* src, int src_len,
 #   [BLOCK .. 2*BLOCK-1]   int32  buf1  (state pong buffer)
 #   [2*BLOCK .. 3*BLOCK-1] uint32 res   (raw limb results, n ≤ BLOCK slots)
 # Plus one static __shared__ int last_nz for the inline trim reduction.
-# ---------------------------------------------------------------------------
-# Carry propagation kernel for transform-based multiplication.
-#
-# One "global parallel" iteration of carry propagation over a chunk array:
-#   dst[i] = (src[i] & chunk_mask) + (src[i-1] >> chunk_bits)
-#
-# src and dst must be different arrays (ping-pong).  All reads from src
-# happen before any writes to dst (separate arrays → no data hazard).
-# Equivalent to one iteration of the original Python carry loop but
-# without any GPU→CPU synchronisation.
-# ---------------------------------------------------------------------------
-_carry_prop_step_kernel = cp.RawKernel(r'''
-extern "C" __global__
-void carry_prop_step(
-    const long long* __restrict__ src,
-    long long* __restrict__ dst,
-    int n, int chunk_bits)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    long long chunk_mask = (1LL << chunk_bits) - 1LL;
-    long long carry_in = (idx > 0) ? (src[idx - 1] >> chunk_bits) : 0LL;
-    dst[idx] = (src[idx] & chunk_mask) + carry_in;
-}
-''', 'carry_prop_step')
-
-# ---------------------------------------------------------------------------
-# After fixed-count carry propagation, each element is at most 2^chunk_bits.
-# Extract the 3-state encoding used by the add/sub prefix scan:
-#   2 = generate: this position already carries (value >> chunk_bits == 1)
-#   1 = propagate: low bits are all-ones; adding carry-in 1 would overflow
-#   0 = kill: no carry out regardless of carry-in
-# ---------------------------------------------------------------------------
-_extract_mul_states_kernel = cp.RawKernel(r'''
-extern "C" __global__
-void extract_mul_states(
-    const long long* __restrict__ src,
-    int* __restrict__ states,
-    int n, int chunk_bits)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    long long chunk_mask = (1LL << chunk_bits) - 1LL;
-    long long val = src[idx];
-    int carry = (val >> chunk_bits) ? 1 : 0;
-    long long chunk = val & chunk_mask;
-    if (carry)
-        states[idx] = 2;
-    else if (chunk == chunk_mask)
-        states[idx] = 1;
-    else
-        states[idx] = 0;
-}
-''', 'extract_mul_states')
-
-# ---------------------------------------------------------------------------
-# Apply prefix-scan-resolved carry states back to the int64 chunk array.
-# After this kernel every element fits in exactly chunk_bits bits.
-# ---------------------------------------------------------------------------
-_apply_mul_carries_kernel = cp.RawKernel(r'''
-extern "C" __global__
-void apply_mul_carries(
-    long long* __restrict__ data,
-    const int* __restrict__ states,
-    int n, int chunk_bits)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    long long chunk_mask = (1LL << chunk_bits) - 1LL;
-    long long val = data[idx] & chunk_mask;
-    if (idx > 0 && states[idx - 1] == 2) {
-        val = (val + 1LL) & chunk_mask;
-    }
-    data[idx] = val;
-}
-''', 'apply_mul_carries')
-
-# ---------------------------------------------------------------------------
-# Phase 2: all-GPU schoolbook multiply producing base-2^16 column sums.
-#
-# One thread = one output column c.  Each uint32 limb is split into two 16-bit
-# half-words (little-endian), and column c accumulates  sum_{i+j=c} a16[i]*b16[j].
-# Every partial product aw*bw < 2^32; a column has at most min(2*na, 2*nb) terms,
-# so the int64 accumulator is safe (min_chunks << 2^31 for any operand we route
-# here — capped by _MUL_SCHOOLBOOK_MAX_WORK).  The int64 column sums feed the
-# same carry-resolution pipeline (carry_prop_step / extract / scan / apply) as
-# the NTT path, so no GPU->CPU roundtrip ever occurs.
-# ---------------------------------------------------------------------------
-_schoolbook_mul16_kernel = cp.RawKernel(r'''
-extern "C" __global__
-void schoolbook_mul16(
-    const unsigned int* __restrict__ a, int na,
-    const unsigned int* __restrict__ b, int nb,
-    long long* __restrict__ out, int n_cols)
-{
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n_cols) return;
-    int na16 = 2 * na;
-    int nb16 = 2 * nb;
-    int i_lo = col - (nb16 - 1);
-    if (i_lo < 0) i_lo = 0;
-    int i_hi = col;
-    if (i_hi > na16 - 1) i_hi = na16 - 1;
-    long long acc = 0;
-    for (int i = i_lo; i <= i_hi; ++i) {
-        int j = col - i;
-        unsigned int aw = (a[i >> 1] >> ((i & 1) * 16)) & 0xFFFFu;
-        unsigned int bw = (b[j >> 1] >> ((j & 1) * 16)) & 0xFFFFu;
-        acc += (long long)(aw * bw);
-    }
-    out[col] = acc;
-}
-''', 'schoolbook_mul16')
-
 _addsub_small_kernel = cp.RawKernel(r'''
 extern "C" __global__
 void addsub_small(
@@ -499,114 +479,21 @@ void gl_fill_powers(unsigned long long* w, unsigned long long base, int m)
 }
 ''', 'gl_fill_powers')
 
-# One DIF (Gentleman-Sande) butterfly stage, in-place.  idx in [0, n_half):
-#   block = idx >> log_half,  j = idx & (half-1)
-#   i0 = block*(2*half) + j,  i1 = i0 + half
-# Twiddle index j*tw_stride < n_half = len(w).  Natural-order in -> bit-reversed
-# out over the whole forward transform (stages run half = n/2 down to 1).
-_ntt_dif_stage_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
-extern "C" __global__
-void ntt_dif_stage(unsigned long long* a, const unsigned long long* w,
-                   int n_half, int half, int log_half, int tw_stride)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n_half) return;
-    int j = idx & (half - 1);
-    size_t i0 = ((size_t)(idx >> log_half) << (log_half + 1)) | (size_t)j;
-    size_t i1 = i0 + (size_t)half;
-    unsigned long long u = a[i0];
-    unsigned long long v = a[i1];
-    a[i0] = gl_addmod(u, v);
-    a[i1] = gl_mulmod(gl_submod(u, v), w[(size_t)j * (size_t)tw_stride]);
-}
-''', 'ntt_dif_stage')
-
-# One DIT (Cooley-Tukey) inverse butterfly stage, in-place, with winv[k]=w^-k.
-# Same index arithmetic as the DIF stage; stages run half = 1 up to n/2, taking
-# bit-reversed input back to natural order.  The 1/n scaling is NOT applied
-# here — it is folded into the pointwise kernel.
-_ntt_dit_inv_stage_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
-extern "C" __global__
-void ntt_dit_inv_stage(unsigned long long* a, const unsigned long long* winv,
-                       int n_half, int half, int log_half, int tw_stride)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n_half) return;
-    int j = idx & (half - 1);
-    size_t i0 = ((size_t)(idx >> log_half) << (log_half + 1)) | (size_t)j;
-    size_t i1 = i0 + (size_t)half;
-    unsigned long long u = a[i0];
-    unsigned long long t = gl_mulmod(a[i1], winv[(size_t)j * (size_t)tw_stride]);
-    a[i0] = gl_addmod(u, t);
-    a[i1] = gl_submod(u, t);
-}
-''', 'ntt_dit_inv_stage')
-
-# Two global stages per pass. Each thread owns four coefficients throughout
-# both butterflies, so the intermediate values stay in registers. This halves
-# full-array traffic without requiring synchronization between thread blocks.
-_ntt_dif_pair_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
-extern "C" __global__
-void ntt_dif_pair(unsigned long long* a, const unsigned long long* w,
-                  int n_quarter, int quarter, int log_quarter, int stride)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n_quarter) return;
-    int j = idx & (quarter - 1);
-    size_t i = ((size_t)(idx >> log_quarter) << (log_quarter + 2)) | (size_t)j;
-    unsigned long long x0 = a[i], x1 = a[i + quarter];
-    unsigned long long x2 = a[i + 2 * (size_t)quarter];
-    unsigned long long x3 = a[i + 3 * (size_t)quarter];
-    unsigned long long w0 = w[(size_t)j * stride];
-    unsigned long long w1 = w[(size_t)(j + quarter) * stride];
-    unsigned long long w2 = w[(size_t)j * (2 * (size_t)stride)];
-    unsigned long long t0 = gl_addmod(x0, x2);
-    unsigned long long t1 = gl_addmod(x1, x3);
-    unsigned long long t2 = gl_mulmod(gl_submod(x0, x2), w0);
-    unsigned long long t3 = gl_mulmod(gl_submod(x1, x3), w1);
-    a[i] = gl_addmod(t0, t1);
-    a[i + quarter] = gl_mulmod(gl_submod(t0, t1), w2);
-    a[i + 2 * (size_t)quarter] = gl_addmod(t2, t3);
-    a[i + 3 * (size_t)quarter] = gl_mulmod(gl_submod(t2, t3), w2);
-}
-''', 'ntt_dif_pair')
-
-_ntt_dit_inv_pair_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
-extern "C" __global__
-void ntt_dit_inv_pair(unsigned long long* a, const unsigned long long* w,
-                      int n_quarter, int quarter, int log_quarter, int stride)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n_quarter) return;
-    int j = idx & (quarter - 1);
-    size_t i = ((size_t)(idx >> log_quarter) << (log_quarter + 2)) | (size_t)j;
-    unsigned long long x0 = a[i], x1 = a[i + quarter];
-    unsigned long long x2 = a[i + 2 * (size_t)quarter];
-    unsigned long long x3 = a[i + 3 * (size_t)quarter];
-    unsigned long long w0 = w[(size_t)j * stride];
-    unsigned long long w1 = w[(size_t)(j + quarter) * stride];
-    unsigned long long w2 = w[(size_t)j * (2 * (size_t)stride)];
-    x1 = gl_mulmod(x1, w2);
-    x3 = gl_mulmod(x3, w2);
-    unsigned long long t0 = gl_addmod(x0, x1);
-    unsigned long long t1 = gl_submod(x0, x1);
-    unsigned long long t2 = gl_mulmod(gl_addmod(x2, x3), w0);
-    unsigned long long t3 = gl_mulmod(gl_submod(x2, x3), w1);
-    a[i] = gl_addmod(t0, t2);
-    a[i + quarter] = gl_addmod(t1, t3);
-    a[i + 2 * (size_t)quarter] = gl_submod(t0, t2);
-    a[i + 3 * (size_t)quarter] = gl_submod(t1, t3);
-}
-''', 'ntt_dit_inv_pair')
-
-# The final forward / initial inverse stages only communicate within a tile.
-# Read/write global coefficients once and use block barriers in shared memory
-# between these stages. The twiddle stride still refers to the full transform.
+# The transform is radix-2 DIF forward (natural order in, bit-reversed out) and
+# DIT inverse (the reverse), so no bit-reversal pass is needed.  Both kernels load
+# 1024 coefficients into shared memory, run several stages there, and write them
+# back: ntt_tile handles the 10 stages that stay within 1024 neighbours, and
+# ntt_columns the wider ones, up to _NTT_COLUMN_STAGES per pass.
+#
+# Twiddles come from one small table per length n (see _get_ntt_tables) that stays
+# in cache.  A full n/2-entry table would cost more memory traffic than the data.
 _NTT_TILE = 1024
+_NTT_COLUMN_STAGES = 7
+
 _ntt_tile_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
 extern "C" __global__
-void ntt_tile(unsigned long long* a, const unsigned long long* w,
-              int n, int tile, int inverse)
+void ntt_tile(unsigned long long* a, const unsigned long long* tw,
+              int tile, int inverse)
 {
     extern __shared__ unsigned long long values[];
     int t = threadIdx.x;
@@ -619,7 +506,7 @@ void ntt_tile(unsigned long long* a, const unsigned long long* w,
             int j = t & (half - 1);
             int i = 2 * (t - j) + j;
             unsigned long long u = values[i];
-            unsigned long long v = gl_mulmod(values[i + half], w[(size_t)j * (n / (2 * half))]);
+            unsigned long long v = gl_mulmod(values[i + half], tw[j * (tile / (2 * half))]);
             values[i] = gl_addmod(u, v);
             values[i + half] = gl_submod(u, v);
             __syncthreads();
@@ -630,7 +517,7 @@ void ntt_tile(unsigned long long* a, const unsigned long long* w,
             int i = 2 * (t - j) + j;
             unsigned long long u = values[i], v = values[i + half];
             values[i] = gl_addmod(u, v);
-            values[i + half] = gl_mulmod(gl_submod(u, v), w[(size_t)j * (n / (2 * half))]);
+            values[i + half] = gl_mulmod(gl_submod(u, v), tw[j * (tile / (2 * half))]);
             __syncthreads();
         }
     }
@@ -638,6 +525,69 @@ void ntt_tile(unsigned long long* a, const unsigned long long* w,
     a[base + t + tile / 2] = values[t + tile / 2];
 }
 ''', 'ntt_tile')
+
+# r stages whose butterfly distances are 2^log_s ... 2^(log_s + r - 1).  They mix
+# 2^r rows that lie 2^log_s apart; a block handles 1024 >> r adjacent columns.
+#
+# In the stage of distance 2^(log_s + m) the twiddle of row bits l and column c is
+# w_{2^(m+1)}^l * w_{2^(log_s+m+1)}^c.  The second factor does not depend on the
+# row bits still to be processed, so it moves out of the butterflies.  Collected
+# over all r stages it is w_{2^(log_s+r)}^(c * bitreverse(row)): one
+# multiplication per coefficient, after the forward or before the inverse stages.
+_ntt_columns_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
+__device__ __forceinline__ unsigned long long twist(
+    unsigned long long v, const unsigned long long* tw, size_t column, int row,
+    int r, int shift, int split)
+{
+    size_t e = (column * (size_t)(__brev((unsigned int)row) >> (32 - r))) << shift;
+    if (e == 0) return v;
+    const unsigned long long* lo = tw + 512;
+    const unsigned long long* hi = lo + ((size_t)1 << split);
+    return gl_mulmod(v, gl_mulmod(lo[e & (((size_t)1 << split) - 1)], hi[e >> split]));
+}
+extern "C" __global__
+void ntt_columns(unsigned long long* a, const unsigned long long* tw,
+                 int log_n, int log_s, int r, int split, int inverse)
+{
+    extern __shared__ unsigned long long values[];
+    int t = threadIdx.x;
+    int log_c = 10 - r;
+    int group_bits = log_s - log_c;
+    size_t first = (size_t)(blockIdx.x & ((1 << group_bits) - 1)) << log_c;
+    size_t base = ((size_t)(blockIdx.x >> group_bits) << (log_s + r)) | first;
+    int shift = log_n - log_s - r;
+
+    for (int x = t; x < 1024; x += 512) {
+        int row = x >> log_c, c = x & ((1 << log_c) - 1);
+        unsigned long long v = a[base + ((size_t)row << log_s) + c];
+        values[x] = inverse ? twist(v, tw, first + c, row, r, shift, split) : v;
+    }
+    __syncthreads();
+    for (int stage = 0; stage < r; ++stage) {
+        int m = inverse ? stage : r - 1 - stage;
+        int half = 1 << (m + log_c);
+        int low = t & (half - 1);
+        int i = 2 * (t - low) + low;
+        unsigned long long w = tw[(low >> log_c) << (9 - m)];
+        unsigned long long u = values[i], v = values[i + half];
+        if (inverse) {
+            v = gl_mulmod(v, w);
+            values[i] = gl_addmod(u, v);
+            values[i + half] = gl_submod(u, v);
+        } else {
+            values[i] = gl_addmod(u, v);
+            values[i + half] = gl_mulmod(gl_submod(u, v), w);
+        }
+        __syncthreads();
+    }
+    for (int x = t; x < 1024; x += 512) {
+        int row = x >> log_c, c = x & ((1 << log_c) - 1);
+        unsigned long long v = values[x];
+        a[base + ((size_t)row << log_s) + c] =
+            inverse ? v : twist(v, tw, first + c, row, r, shift, split);
+    }
+}
+''', 'ntt_columns')
 
 # Fused pointwise product + 1/n scaling: a[k] <- a[k]*b[k]*scale mod p.
 # b may alias a (squaring): the kernel only reads b, so it is safe.
@@ -656,18 +606,17 @@ void ntt_pointwise_scale(unsigned long long* a, const unsigned long long* b,
 class GPUBigInt:
     def __init__(self, max_bits=1_000_000):
         self.device_id = cp.cuda.runtime.getDevice()
+        self._zero = cp.array([0], dtype=cp.uint32)
         self._one = cp.array([1], dtype=cp.uint32)
         self._scan_dummy = cp.empty(1, dtype=cp.int32)
-        self._trim_idx_buf = cp.empty(1, dtype=cp.int32)
+        self._trim_idx_buf = cp.empty(2, dtype=cp.int32)
         self._compare_buf = cp.empty(1, dtype=cp.uint64)
         self._states_buf = cp.empty(0, dtype=cp.int32)  # grown lazily
         self._scan_bufs: list[cp.ndarray] = []
-        # int64 carry ping-pong buffers, shared by the schoolbook and NTT mul
-        # paths.  Grown lazily by _ensure_carry_capacity(); never shrunk.
-        self._carry_ping = cp.empty(0, dtype=cp.int64)
-        self._carry_pong = cp.empty(0, dtype=cp.int64)
+        # uint64 column sums (schoolbook and distributed NTT products).
+        self._columns_buf = cp.empty(0, dtype=cp.uint64)
         # NTT workspace (uint64 mod-p coefficient pads) and twiddle-table cache
-        # keyed by transform length n.  Grown lazily by _ensure_ntt_capacity().
+        # keyed by transform length n.  Grown lazily by _scratch().
         self._ntt_buf_a = cp.empty(0, dtype=cp.uint64)
         self._ntt_buf_b = cp.empty(0, dtype=cp.uint64)
         self._ntt_tables: dict[int, tuple] = {}
@@ -691,124 +640,114 @@ class GPUBigInt:
             self._scan_bufs.append(cp.empty(blocks, dtype=cp.int32))
             size = blocks
 
-    def _ensure_carry_capacity(self, carry_n: int) -> None:
-        """Grow the int64 carry ping-pong buffers to hold carry_n chunk sums.
+    def _scratch(self, name: str, n: int) -> cp.ndarray:
+        """First n elements of the uint64 scratch buffer ``name``, grown if needed.
 
-        Shared by the schoolbook and NTT mul paths (both write base-2^16 column
-        sums here for the carry-resolution pipeline).  Amortised: grows but
-        never shrinks.
+        The old buffer is dropped before the new one is allocated, which lowers
+        peak memory.  Each buffer tracks its own size, so an out-of-memory error
+        leaves the engine usable for smaller operands.
         """
-        if carry_n <= len(self._carry_ping):
-            return
-        self._carry_ping = cp.empty(carry_n, dtype=cp.int64)
-        self._carry_pong = cp.empty(carry_n, dtype=cp.int64)
-
-    def _ensure_ntt_capacity(self, n: int) -> None:
-        """Grow uint64 transform pads. Carry storage uses the shorter linear
-        convolution length, not the power-of-two padded transform length."""
-        if n > len(self._ntt_buf_a):
-            self._ntt_buf_a = cp.empty(n, dtype=cp.uint64)
-            self._ntt_buf_b = cp.empty(n, dtype=cp.uint64)
+        if n > len(getattr(self, name)):
+            setattr(self, name, cp.empty(0, dtype=cp.uint64))
+            setattr(self, name, cp.empty(n, dtype=cp.uint64))
+        return getattr(self, name)[:n]
 
     def _get_ntt_tables(self, n: int):
-        """Return (w_fwd, w_inv, inv_n) for transform length n (a power of two).
+        """Return (fwd, inv, inv_n) for transform length n (a power of two).
 
-        w_fwd[k] = w_n^k and w_inv[k] = w_n^-k for k in [0, n/2), where w_n is a
-        primitive n-th root of unity mod p; inv_n = n^-1 mod p (Python int).
-        Cached per n like a transform plan — the roots are generated once on the
-        GPU by the square-and-multiply fill kernel."""
+        With w a primitive n-th root of unity mod p, fwd packs three tables:
+          [0, 512)   powers of the primitive min(n, 1024)-th root w^(n/tile);
+          next 2^s   w^k for k < 2^s, s = ceil(log2(n) / 2);
+          the rest   w^(k * 2^s), so any power of w is a product of two entries.
+        inv is the same for w^-1, and inv_n = n^-1 mod p (Python int)."""
         cached = self._ntt_tables.get(n)
         if cached is not None:
             return cached
-        half = max(1, n // 2)
-        w_n = pow(_GL_PRIMITIVE_ROOT, (_GL_P - 1) // n, _GL_P)
-        w_n_inv = pow(w_n, _GL_P - 2, _GL_P)
-        inv_n = pow(n, _GL_P - 2, _GL_P)
-        w_fwd = cp.empty(half, dtype=cp.uint64)
-        w_inv = cp.empty(half, dtype=cp.uint64)
-        blocks = (half + _BLOCK - 1) // _BLOCK
-        _gl_fill_powers_kernel((blocks,), (_BLOCK,), (w_fwd, np.uint64(w_n), half))
-        _gl_fill_powers_kernel((blocks,), (_BLOCK,), (w_inv, np.uint64(w_n_inv), half))
-        tables = (w_fwd, w_inv, inv_n)
+        log_n = n.bit_length() - 1
+        split = (log_n + 1) // 2
+        sizes = (512, 1 << split, 1 << (log_n - split))
+
+        def build(root):
+            table = cp.empty(sum(sizes), dtype=cp.uint64)
+            start = 0
+            for size, step in zip(sizes, (n // min(n, _NTT_TILE), 1, 1 << split)):
+                _gl_fill_powers_kernel(
+                    ((size + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
+                    (table[start:start + size], np.uint64(pow(root, step, _GL_P)), size))
+                start += size
+            return table
+
+        root = pow(_GL_PRIMITIVE_ROOT, (_GL_P - 1) // n, _GL_P)
+        tables = (build(root), build(pow(root, _GL_P - 2, _GL_P)), pow(n, _GL_P - 2, _GL_P))
         self._ntt_tables[n] = tables
         return tables
 
+    @staticmethod
+    def _ntt_column_passes(n):
+        """(log_s, r) of each ntt_columns pass, in inverse order (narrowest first)."""
+        stages = max(0, n.bit_length() - _NTT_TILE.bit_length())
+        count = -(-stages // _NTT_COLUMN_STAGES)
+        passes = []
+        log_s = _NTT_TILE.bit_length() - 1
+        for i in range(count):
+            r = (stages + i) // count  # sizes differ by at most one, sum to stages
+            passes.append((log_s, r))
+            log_s += r
+        return passes
+
+    def _ntt_columns(self, a, n, table, log_s, r, inverse):
+        log_n = n.bit_length() - 1
+        _ntt_columns_kernel(
+            (n // _NTT_TILE,), (_NTT_TILE // 2,),
+            (a, table, log_n, log_s, r, (log_n + 1) // 2, inverse),
+            shared_mem=_NTT_TILE * 8)
+
     def _ntt_forward(self, a, n, w_fwd):
-        """In-place DIF: register-fused global stages, then a shared tile."""
+        """In-place DIF transform: wide column passes, then the local tile."""
         if n < 2:
             return
+        for log_s, r in reversed(self._ntt_column_passes(n)):
+            self._ntt_columns(a, n, w_fwd, log_s, r, 0)
         tile = min(n, _NTT_TILE)
-        half = n // 2
-        log_half = n.bit_length() - 2
-        while half >= tile:
-            if half >= 2 * tile:
-                _ntt_dif_pair_kernel(
-                    (((n // 4) + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-                    (a, w_fwd, n // 4, half // 2, log_half - 1, n // (2 * half)))
-                half >>= 2
-                log_half -= 2
-            else:
-                _ntt_dif_stage_kernel(
-                    (((n // 2) + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-                    (a, w_fwd, n // 2, half, log_half, n // (2 * half)))
-                half >>= 1
-                log_half -= 1
-        _ntt_tile_kernel((n // tile,), (tile // 2,),
-                         (a, w_fwd, n, tile, 0), shared_mem=tile * 8)
+        _ntt_tile_kernel((n // tile,), (tile // 2,), (a, w_fwd, tile, 0),
+                         shared_mem=tile * 8)
 
     def _ntt_inverse(self, a, n, w_inv):
-        """In-place DIT: shared tile then global pairs; scaling is separate."""
+        """In-place DIT transform, the exact reverse; 1/n scaling is separate."""
         if n < 2:
             return
         tile = min(n, _NTT_TILE)
-        _ntt_tile_kernel((n // tile,), (tile // 2,),
-                         (a, w_inv, n, tile, 1), shared_mem=tile * 8)
-        half = tile
-        log_half = tile.bit_length() - 1
-        while half < n:
-            if 4 * half <= n:
-                _ntt_dit_inv_pair_kernel(
-                    (((n // 4) + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-                    (a, w_inv, n // 4, half, log_half, n // (4 * half)))
-                half <<= 2
-                log_half += 2
-            else:
-                _ntt_dit_inv_stage_kernel(
-                    (((n // 2) + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-                    (a, w_inv, n // 2, half, log_half, n // (2 * half)))
-                half <<= 1
-                log_half += 1
+        _ntt_tile_kernel((n // tile,), (tile // 2,), (a, w_inv, tile, 1),
+                         shared_mem=tile * 8)
+        for log_s, r in self._ntt_column_passes(n):
+            self._ntt_columns(a, n, w_inv, log_s, r, 1)
 
     def _mul_ntt(self, a_gpu, b_gpu, is_square=False):
         """Exact big-integer multiply via NTT over the Goldilocks prime.
 
-        uint32 little-endian limb arrays in, a uint32 limb array (<= la+lb
-        limbs) out.  16-bit chunks are convolved mod p (no rounding, exact at
-        any size), then the resulting base-2^16 column sums run through the
-        shared carry-resolution pipeline.  is_square (a_gpu is b_gpu) does one
-        forward transform and squares it pointwise."""
-        chunk_bits = 16
+        uint32 little-endian limb arrays in, a la+lb limb array out.  16-bit
+        chunks are convolved mod p, then _finish_product resolves the column
+        sums.  is_square (a_gpu is b_gpu) does one forward transform and squares
+        it pointwise."""
         a_ch = cp.ascontiguousarray(a_gpu).view(cp.uint16)
         b_ch = a_ch if is_square else cp.ascontiguousarray(b_gpu).view(cp.uint16)
         n_a, n_b = len(a_ch), len(b_ch)
-        # Column sums are < min_chunks*(2^16-1)^2; this keeps them < 2^63 for the
-        # int64 carry pipeline (also << p, so the mod-p transform is exact).
-        assert min(n_a, n_b) * (0xFFFF ** 2) < (1 << 63)
-
         n_conv = n_a + n_b - 1
         n = 1 << max(0, n_conv - 1).bit_length()   # next power of two >= n_conv
+        # The kernels take signed 32-bit lengths.  This also bounds every column
+        # sum by 2^30 * (2^16-1)^2 < p, so the mod-p convolution is exact.
+        if n >= 1 << 31:
+            raise ValueError("operand size exceeds the current CUDA kernel index range")
 
         w_fwd, w_inv, inv_n = self._get_ntt_tables(n)
-        self._ensure_ntt_capacity(n)
-
-        fa = self._ntt_buf_a[:n]
+        fa = self._scratch("_ntt_buf_a", n)
         fa[:n_a] = a_ch          # cast uint16 -> uint64 on assignment
         fa[n_a:] = 0             # clear pad tail (buffer is reused)
         self._ntt_forward(fa, n, w_fwd)
         if is_square:
             fb = fa
         else:
-            fb = self._ntt_buf_b[:n]
+            fb = self._scratch("_ntt_buf_b", n)
             fb[:n_b] = b_ch
             fb[n_b:] = 0
             self._ntt_forward(fb, n, w_fwd)   # forward uses w_fwd for both
@@ -817,20 +756,9 @@ class GPUBigInt:
         _ntt_pointwise_scale_kernel(
             (blocks,), (_BLOCK,), (fa, fb, np.uint64(inv_n), n))
         self._ntt_inverse(fa, n, w_inv)
-
-        # Feed the exact column sums into the shared carry pipeline.
-        # Cyclic-safe padding guarantees coefficients beyond n_conv are zero.
-        # Resolve only the linear convolution and its carry-out slot, avoiding
-        # whole-array carry passes over the power-of-two padding.
-        carry_n = n_conv + 1
-        self._ensure_carry_capacity(carry_n)
-        ping = self._carry_ping[:carry_n]
-        ping[:n_conv] = fa[:n_conv]  # uint64 -> int64; values < 2^63
-        ping[n_conv] = 0
-        max_bits = 2 * chunk_bits + min(n_a, n_b).bit_length()
-        ping = self._resolve_carries(carry_n, chunk_bits, max_bits)
-        return self._recombine_chunks(ping, carry_n, chunk_bits,
-                                      len(a_gpu) + len(b_gpu))
+        # Only the linear convolution: coefficients beyond n_conv are zero padding.
+        return self._finish_product(_columns16_to_limbs_kernel, fa, n_conv,
+                                    len(a_gpu) + len(b_gpu))
 
     def _scan(self, states, n, _level=0):
         blocks = (n + _BLOCK - 1) // _BLOCK
@@ -874,7 +802,7 @@ class GPUBigInt:
             blocks_ext = ((n + extra) + _BLOCK - 1) // _BLOCK
             _apply_carries_kernel(
                 (blocks_ext,), (_BLOCK,),
-                (result, states, n, int(is_sub)))
+                (result, states, n, int(is_sub), self._trim_idx_buf))
         return result
 
     def add(self, a_gpu, b_gpu):
@@ -886,19 +814,23 @@ class GPUBigInt:
     def _addsub_trimmed(self, a_gpu, b_gpu, is_sub):
         """add/sub returning (trimmed_result, is_zero) for the TabaiInt layer.
 
-        On the fused single-block path the trim index is already sitting in
-        _trim_idx_buf (addsub_small writes it), so we consume it directly and
-        skip a second find_last_nonzero launch plus the constructor's re-trim.
-        The raw add/sub above stay sync-free and are used internally (Newton).
-        """
+        The kernels already reported where the result ends, so this skips the
+        find_last_nonzero launch.  The raw add/sub stay sync-free (Newton)."""
         result = self._addsub(a_gpu, b_gpu, is_sub)
-        n = max(len(a_gpu), len(b_gpu))
-        if n <= _BLOCK:
-            last = int(self._trim_idx_buf[0])  # trim index from addsub_small
-            if last < 0:
-                return cp.array([0], dtype=cp.uint32), True
-            return result[:last + 1], False
-        return self._trim_z(result)
+        if max(len(a_gpu), len(b_gpu)) <= _BLOCK:
+            return self._cut(result, int(self._trim_idx_buf[0]))  # from addsub_small
+        return self._trim_carried(result, len(result))
+
+    def _trim_carried(self, result, total):
+        """Trim the result of the latest apply_carries launch, which covered
+        total limbs.  One sync, plus a scan only after massive cancellation."""
+        blocks = (total + _BLOCK - 1) // _BLOCK
+        last, second = self._trim_idx_buf.get().tolist()
+        if last < 0 and blocks > 1:
+            last = second
+        if last < 0 and blocks > 2:
+            last = self._last_nonzero(result[:(blocks - 2) * _BLOCK])
+        return self._cut(result, last)
 
     def add_trimmed(self, a_gpu, b_gpu):
         return self._addsub_trimmed(a_gpu, b_gpu, False)
@@ -906,12 +838,16 @@ class GPUBigInt:
     def sub_trimmed(self, a_gpu, b_gpu):
         return self._addsub_trimmed(a_gpu, b_gpu, True)
 
+    def mul_trimmed(self, a_gpu, b_gpu):
+        """mul returning (trimmed_result, is_zero) for the TabaiInt layer."""
+        result = self.mul(a_gpu, b_gpu)
+        # Every path ends in this engine's _finish_product: one carry-out slot.
+        return self._trim_carried(result, len(result) + 1)
+
     def mul(self, a_gpu, b_gpu):
-        # Dispatch.  For small per-column work an all-GPU schoolbook kernel
-        # avoids the transform's plan/malloc overhead and any host roundtrip;
-        # above the threshold the O(n log n) NTT wins over O(n^2) columns.
         la, lb = len(a_gpu), len(b_gpu)
-        if la * lb <= _MUL_SCHOOLBOOK_MAX_WORK:
+        if (la * lb <= _MUL_SCHOOLBOOK_MAX_WORK
+                or min(la, lb) <= _MUL_SCHOOLBOOK_MAX_SHORT):
             return self._mul_schoolbook(a_gpu, b_gpu)
         distributed = _distributed_multiplier.get()
         if distributed is not None and 32 * max(la, lb) >= distributed.min_bits:
@@ -921,86 +857,39 @@ class GPUBigInt:
         # its forward transform — one forward NTT instead of two.
         return self._mul_ntt(a_gpu, b_gpu, is_square=a_gpu is b_gpu)
 
-    def _resolve_carries(self, carry_n, chunk_bits, max_bits):
-        """Resolve base-2^chunk_bits column sums into final chunk values.
+    def _finish_product(self, kernel, columns, n_cols, n_limbs):
+        """Turn column sums into n_limbs uint32 limbs.  No GPU->CPU sync.
 
-        The caller must have already written the (arbitrary-magnitude) int64
-        column sums into self._carry_ping[:carry_n], including a zeroed
-        carry-out slot at the top.  Returns the buffer (ping or pong, depending
-        on iteration parity) whose first carry_n int64 elements each hold a
-        value < 2^chunk_bits.  Zero GPU->CPU syncs.
-
-        max_bits is an upper bound on the bit length of the largest input column
-        sum; it fixes the number of carry_prop_step iterations.  Over-estimating
-        is harmless (once every element is < 2^chunk_bits the step is a no-op).
+        kernel is the *_to_limbs kernel matching the column layout.
         """
-        ping = self._carry_ping[:carry_n]
-        pong = self._carry_pong[:carry_n]
-        blocks_carry = (carry_n + _BLOCK - 1) // _BLOCK
-
-        # Step 1: fixed-count carry reduction (no sync).
-        k = -(-max_bits // chunk_bits)
-        for _ in range(k):
-            _carry_prop_step_kernel(
-                (blocks_carry,), (_BLOCK,),
-                (ping, pong, carry_n, chunk_bits))
-            ping, pong = pong, ping
-
-        # Step 2: extract 3-state encoding and parallel prefix-scan (no sync).
-        self._ensure_capacity(carry_n)
-        states = self._states_buf[:carry_n]
-        _extract_mul_states_kernel(
-            (blocks_carry,), (_BLOCK,),
-            (ping, states, carry_n, chunk_bits))
-        self._scan(states, carry_n)
-
-        # Step 3: apply resolved carries (no sync).
-        _apply_mul_carries_kernel(
-            (blocks_carry,), (_BLOCK,),
-            (ping, states, carry_n, chunk_bits))
-        return ping
-
-    def _recombine_chunks(self, ping, carry_n, chunk_bits, max_limbs):
-        """Pack carry_n resolved base-2^chunk_bits chunks (int64, each
-        < 2^chunk_bits) into uint32 limbs, conservatively trimmed to max_limbs.
-
-        Writes into one padded buffer (no cp.concatenate whole-array copy):
-        cast the chunks in, zeroing only the <= chunks_per_limb-1 pad tail.
-        No GPU->CPU sync.
-        """
-        out_dtype = cp.uint16 if chunk_bits == 16 else cp.uint8
-        chunks_per_limb = 32 // chunk_bits  # 2 for uint16, 4 for uint8
-        n_padded = ((carry_n + chunks_per_limb - 1) // chunks_per_limb) * chunks_per_limb
-        out = cp.empty(n_padded, dtype=out_dtype)
-        if n_padded > carry_n:
-            out[carry_n:] = 0
-        out[:carry_n] = ping   # cast int64 -> uint16/uint8 on assignment
-        limbs = out.view(cp.uint32)
-        return limbs[:max_limbs] if len(limbs) > max_limbs else limbs
+        # apply_carries always writes a carry-out slot; a product never uses it.
+        result = cp.empty(n_limbs + 1, dtype=cp.uint32)
+        self._ensure_capacity(n_limbs)
+        states = self._states_buf[:n_limbs]
+        kernel(((n_limbs + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
+               (columns, n_cols, result, states, n_limbs))
+        self._scan(states, n_limbs)
+        _apply_carries_kernel(
+            ((n_limbs + _BLOCK) // _BLOCK,), (_BLOCK,),
+            (result, states, n_limbs, 0, self._trim_idx_buf))
+        return result[:n_limbs]
 
     def _mul_schoolbook(self, a_gpu, b_gpu):
-        # base-2^16 column sums straight into the carry buffer, then the shared
-        # carry-resolution pipeline.  No transform, no host roundtrip.
-        chunk_bits = 16
         la, lb = len(a_gpu), len(b_gpu)
-        na16, nb16 = 2 * la, 2 * lb
-        n_cols = na16 + nb16 - 1
-        carry_n = n_cols + 1
-        self._ensure_carry_capacity(carry_n)
-        ping = self._carry_ping[:carry_n]
+        n_cols = la + lb - 1
+        columns = self._scratch("_columns_buf", 2 * n_cols)
+        _schoolbook_mul_kernel(
+            ((n_cols + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
+            (a_gpu, la, b_gpu, lb, columns, n_cols))
+        return self._finish_product(_columns32_to_limbs_kernel, columns, n_cols, la + lb)
 
-        blocks = (n_cols + _BLOCK - 1) // _BLOCK
-        _schoolbook_mul16_kernel(
-            (blocks,), (_BLOCK,),
-            (a_gpu, la, b_gpu, lb, ping, n_cols))
-        ping[n_cols] = 0  # carry-out slot
-
-        # Each column sum <= min(na16, nb16) * (2^16-1)^2 < 2^(2*16) * min(...);
-        # its bit length is bounded by 2*chunk_bits + bit_length(min terms).
-        n_terms = min(na16, nb16)
-        max_bits = 2 * chunk_bits + n_terms.bit_length()
-        ping = self._resolve_carries(carry_n, chunk_bits, max_bits)
-        return self._recombine_chunks(ping, carry_n, chunk_bits, la + lb)
+    def _last_nonzero(self, gpu_arr):
+        """Index of the highest non-zero limb, or -1.  One GPU->CPU sync."""
+        n = len(gpu_arr)
+        self._trim_idx_buf.fill(-1)  # async, ordered on the current stream
+        blocks = (n + _BLOCK - 1) // _BLOCK
+        _find_last_nonzero_kernel((blocks,), (_BLOCK,), (gpu_arr, n, self._trim_idx_buf))
+        return int(self._trim_idx_buf[0])
 
     def _trim_z(self, gpu_arr):
         """Trim leading zero limbs; also report whether the result is zero.
@@ -1013,14 +902,27 @@ class GPUBigInt:
         n = len(gpu_arr)
         if n == 0:
             return cp.array([0], dtype=cp.uint32), True
-        # Reset pre-allocated buffer (async, serialized on the null stream)
-        self._trim_idx_buf.fill(-1)
-        blocks = (n + _BLOCK - 1) // _BLOCK
-        _find_last_nonzero_kernel((blocks,), (_BLOCK,), (gpu_arr, n, self._trim_idx_buf))
-        last = int(self._trim_idx_buf[0])  # GPU→CPU sync
+        # The top limb is almost always within the last block, so look there
+        # first; only massive cancellation needs the full scan.
+        top = max(0, n - _BLOCK)
+        last = self._last_nonzero(gpu_arr[top:])
+        if last >= 0:
+            last += top
+        elif top:
+            last = self._last_nonzero(gpu_arr[:top])
+        return self._cut(gpu_arr, last)
+
+    @staticmethod
+    def _cut(gpu_arr, last):
+        """(gpu_arr[:last + 1], False), or (zero, True) if last < 0."""
         if last < 0:
             return cp.array([0], dtype=cp.uint32), True
-        return gpu_arr[:last + 1], False
+        out = gpu_arr[:last + 1]
+        owner = out.base
+        if (owner is not None and owner.nbytes > _COMPACT_MIN_BYTES
+                and 2 * out.nbytes <= owner.nbytes):
+            out = out.copy()
+        return out, False
 
     def _trim(self, gpu_arr):
         arr, _ = self._trim_z(gpu_arr)
@@ -1066,7 +968,7 @@ class GPUBigInt:
 
     def _to_int(self, gpu_arr):
         """Convert GPU uint32 little-endian limb array to Python int."""
-        arr = cp.asnumpy(self._trim(gpu_arr))
+        arr = cp.asnumpy(gpu_arr)
         return int.from_bytes(arr.tobytes(), 'little')
 
     def _from_int(self, n):
@@ -1081,213 +983,96 @@ class GPUBigInt:
         arr_np = np.frombuffer(b, dtype=np.uint32)
         return cp.asarray(arr_np)
 
-    def _reciprocal(self, b, p):
-        """Return floor(2^p / b) as a uint32 GPU array.
+    def _normalize(self, gpu_arr):
+        """Return (trimmed array, bit length).  One sync if already trimmed."""
+        top = int(gpu_arr[-1])
+        if top == 0 and len(gpu_arr) > 1:
+            gpu_arr = self._trim(gpu_arr)
+            top = int(gpu_arr[-1])
+        return gpu_arr, (len(gpu_arr) - 1) * 32 + top.bit_length()
 
-        Dispatches to the GPU Newton path for large p, otherwise computes the
-        reciprocal on the CPU with Python big-int division.  Caller must
-        guarantee b > 0, b already trimmed (top limb non-zero), and p % 32 == 0.
+    def _reciprocal(self, b, n_b, p):
+        """Approximate 2^p / b from below: 0 < 2^p/b - x < 4.
+
+        b is trimmed with bit length n_b, p % 32 == 0 and p >= n_b + 32.
+
+        Write r(e) = 2^e / b and q(e) = e - n_b, so 2^q < r(e) <= 2^(q+1).  Each
+        step takes y ~ r(e) to z ~ r(E), roughly doubling q, by Newton's
+        z = 2^(E-e) * y * (1 + D/2^e) with D = 2^e - b*y.  The exponents are
+        multiples of 32, so every scaling is a limb slice, and no step needs a
+        GPU->CPU sync.
+
+        Invariant: 0.5 <= r(e) - y < 4.  D is therefore never negative and has
+        a known width, so it is read off as the low limbs of -(b*y).  Per step,
+        in units of the last place of z:
+          * Newton's own error is below 0.5 (E is chosen so q(E) <= 2 q(e) - 5);
+          * dropping low limbs of b raises z by at most 0.5;
+          * dropping low limbs of D lowers z by less than 0.5;
+          * the final floor and the explicit "- 1" lower it by less than 2.
+        The "- 1" outweighs the only upward error, which restores the invariant.
         """
-        # b is trimmed and non-zero, so its bit length needs no re-trim — just
-        # the top limb's bit_length (one unavoidable read).
-        n_b = (len(b) - 1) * 32 + int(b[-1]).bit_length()
-        if p < n_b:
-            return cp.array([0], dtype=cp.uint32)
+        # Choose the exponents top-down, so that rounding them up to a limb
+        # boundary adds precision instead of outrunning it.
+        exponents = [p]
+        while exponents[-1] - n_b > _DIV_SEED_BITS:
+            q_prev = (exponents[-1] - n_b + 6) // 2
+            exponents.append((n_b + q_prev + 31) // 32 * 32)
 
-        # Newton needs at least 53 bits of headroom below p to seed from float64.
-        # In other regimes the result has only a handful of bits anyway, so CPU //
-        # is the right tool.
-        if p < n_b + 53 or p // 32 <= _DIV_NEWTON_THRESHOLD_LIMBS:
-            b_int = self._to_int(b)
-            return self._from_int((1 << p) // b_int)
-        return self._newton_reciprocal(b, p, n_b)
+        # Seed on the host from the top limbs of b, rounding b up if cut.
+        e = exponents.pop()
+        k = max(0, len(b) - ((e - n_b + 2 + 31) // 32 + 1))
+        b_top = self._to_int(b[k:]) + (1 if k else 0)
+        y = self._from_int((1 << (e - 32 * k)) // b_top - 1)
 
-    def _newton_reciprocal(self, b, p, n_b):
-        """Compute floor(2^p / b) via doubling-precision Newton iteration.
-
-        A fixed-precision Newton needs ~log2(p/53) iterations, each a full
-        scale-p multiply: ~log2(p) * M(p) work.  This version ramps the working
-        precision so early iterations are cheap, costing only ~constant * M(p).
-
-        The whole computation tracks x as an approximation of the real value
-        2^e/b at a "b-exponent" e that is always a multiple of 32.  Because b is
-        only ever truncated by dropping whole low limbs (b_trunc = floor(b/2^d),
-        d a multiple of 32), every working scale stays 32-bit aligned, so each
-        ">> scale" is a free little-endian array slice.  Framing x by its
-        b-exponent makes the per-step change of truncation transparent: a
-        differently-truncated b_trunc still approximates the same real 2^e/b.
-
-        Steps:
-          1. Exact CPU base seed (~64 quotient bits) from a small top slice of b.
-             Being an exact floor division, the seed is fully accurate to its
-             width (no leading-bit deficit), so accuracy doubles cleanly.
-          2. Ramp: double the quotient precision each step via one Newton step,
-             truncating b to just enough top limbs to cover the new precision.
-          3. Finish: full-b, scale-p fixed-point iteration (the original proven
-             iteration).  Newton maps x = r*(1+e) to r*(1-e^2) <= r*, so it
-             self-corrects any overshoot the truncated ramp introduced and
-             converges to the exact floor from below in ~1-2 iterations.
-          4. Defensive +1 adjustment for an exact floor (same as before).
-
-        Preconditions: b is trimmed, b > 0, p % 32 == 0, p >= n_b + 53.
-        """
-        p_limbs = p // 32
-
-        # For tiny divisors the limb bookkeeping below has too little headroom;
-        # defer to the CPU path (this regime is never the Newton threshold).
-        if n_b < 64:
-            b_int = self._to_int(b)
-            return self._from_int((1 << p) // b_int)
-
-        nb_limbs = len(b)          # b is trimmed, little-endian uint32
-        target_q = p - n_b         # bit length of floor(2^p / b)
-        GUARD = 3                  # extra top limbs of b kept beyond x precision
-
-        def b_top(kb):
-            """Top kb limbs of b as (int value, dropped low-bit count d)."""
-            kb = min(nb_limbs, max(1, kb))
-            d = (nb_limbs - kb) * 32
-            return self._to_int(b[nb_limbs - kb:]), d
-
-        # ---- Step 1: exact CPU base seed (~64 quotient bits) ----------------
-        q0 = min(target_q, 64)
-        ex = ((n_b + q0 + 31) // 32) * 32          # b-exponent, 32-aligned, <= p
-        b_trunc_int, d = b_top((q0 + 31) // 32 + GUARD)
-        x = self._from_int((1 << (ex - d)) // b_trunc_int)
-
-        # ---- Step 2: doubling-precision ramp --------------------------------
-        while ex < p:
-            q_next = 2 * (ex - n_b)
-            ex_next = ((n_b + q_next + 31) // 32) * 32
-            if ex_next > p:
-                ex_next = p
-
-            # Lift x to the new b-exponent: x ~ 2^ex/b  ->  2^ex_next/b.
-            # In little-endian, << is prepending low zero limbs.
-            shift_limbs = (ex_next - ex) // 32
-            if shift_limbs:
-                x = cp.concatenate([cp.zeros(shift_limbs, dtype=cp.uint32), x])
-
-            # Truncate b to the top kb limbs (a slice view; no host transfer —
-            # the ramp Newton step is all on the GPU, unlike the base seed).
-            q_field = ex_next - n_b
-            kb = (q_field + 31) // 32 + GUARD
-            if kb >= nb_limbs:
-                b_trunc, d = b, 0
-            else:
-                b_trunc = b[nb_limbs - kb:]
-                d = (nb_limbs - kb) * 32
-            s = ex_next - d            # scale w.r.t. b_trunc, 32-aligned
-            s_limbs = s // 32
-
-            # One Newton step at scale s: x <- floor(x*(2^(s+1) - b_trunc*x)/2^s)
-            bx = self.mul(b_trunc, x)
-            two = cp.zeros(s_limbs + 1, dtype=cp.uint32)
-            two[s_limbs] = 2
-            diff = self.sub(two, bx)
-            prod = self.mul(x, diff)
-            # >> s is a free low-limb slice.  Then normalise x's width, size-gated:
-            #   * small x: deterministic top slice, no host sync.  b_trunc keeps
-            #     b's top bit, so x = floor(2^s / b_trunc) <= 2^(q_field+1); its
-            #     bit length is at most q_field+2 (equality only for a power-of-two
-            #     b_trunc), i.e. it always fits in q_field//32 + 2 limbs.  Keeping
-            #     exactly that many drops the Newton step's extra leading zeros
-            #     without a find_last_nonzero D2H read.
-            #   * large x: _trim to the exact width.  Here a stray leading-zero
-            #     limb could push the next mul past a transform-length power
-            #     of two and double its cost, which outweighs the one sync.
-            lo = prod[s_limbs:] if len(prod) > s_limbs \
-                else cp.array([0], dtype=cp.uint32)
-            if len(lo) <= _NEWTON_RAMP_TRIM_LIMBS:
-                x = lo[:q_field // 32 + 2]
-            else:
-                x = self._trim(lo)
-
-            ex = ex_next
-
-        # ---- Step 3: single full-b Newton finish (exact, from below) --------
-        # The ramp uses a low-limb-truncated b, so x may still be a hair off the
-        # true 2^p/b.  A single full-precision Newton step is provably enough:
-        #   * the ramp always reaches >= half the target precision (it doubles q
-        #     each step until ex==p), so the relative error e satisfies
-        #     e <= 2^-(q/2), and one step maps e -> e^2 < 2^-q, i.e. within 1 ULP;
-        #   * the map x -> x*(2^(p+1)-b*x)/2^p converges monotonically from below
-        #     (from x=r(1+-f) it lands at r(1-f^2) <= r), so x <= floor(2^p/b)
-        #     afterwards, leaving only a small upward correction for step 4.
-        # A fixed single iteration therefore removes both the old confirmation
-        # iteration and its per-iteration compare (a D2H sync) — measured
-        # finish_iters was 1-2 with the loop, so 1 useful step always sufficed.
-        two_p_plus_1 = cp.zeros(p_limbs + 1, dtype=cp.uint32)
-        two_p_plus_1[p_limbs] = 2
-        bx = self.mul(b, x)
-        diff = self.sub(two_p_plus_1, bx)
-        prod = self.mul(x, diff)
-        x = prod[p_limbs:] if len(prod) > p_limbs \
-            else cp.array([0], dtype=cp.uint32)
-
-        # ---- Step 4: +1 adjustment to the exact floor ----------------------
-        # x <= floor(2^p/b) from the finish, within a couple of ULPs.  Increment
-        # while (x+1)*b <= 2^p.  b*(x+1) = b*x + b, so after one initial mul we
-        # extend by a cheap add per step instead of a full-precision multiply.
-        two_p = cp.zeros(p_limbs + 1, dtype=cp.uint32)
-        two_p[p_limbs] = 1
-        bx = self.mul(b, x)
-        for _ in range(4):
-            bx_next = self.add(bx, b)
-            if self._compare(bx_next, two_p) <= 0:
-                x = self.add(x, self._one)
-                bx = bx_next
-            else:
-                break
-        return x
+        guard = 2
+        while exponents:
+            e_next = exponents.pop()
+            q, q_next = e - n_b, e_next - n_b
+            # b without its low k limbs; D below is in units of 2^(32k).
+            k = max(0, (n_b - 1 - q_next - guard) // 32)
+            bt_bits = n_b - 32 * k
+            width = (bt_bits + 3 + 31) // 32
+            d = self.sub(self._zero, self.mul(b[k:], y)[:width])
+            j = max(0, (q + bt_bits - q_next - guard) // 32)
+            correction = self.mul(y, d[j:])[(2 * e - e_next) // 32 - j - k:]
+            lifted = cp.concatenate(
+                [cp.zeros((e_next - e) // 32, dtype=cp.uint32), y])
+            z = self.add(lifted, correction)[:q_next // 32 + 1]
+            y = self.sub(z, self._one)
+            e = e_next
+        return y
 
     def divmod(self, a_gpu, b_gpu):
-        b = self._trim(b_gpu)
-        a = self._trim(a_gpu)
-        if len(b) == 1 and int(b[0]) == 0:
+        b, b_bits = self._normalize(b_gpu)
+        if b_bits == 0:
             raise ZeroDivisionError("division by zero")
-        cmp = self._compare(a, b)
-        if cmp < 0:
-            # a is already trimmed and immutable, so it is the remainder as-is
-            # (no defensive copy needed — no kernel ever writes to an operand).
+        a, a_bits = self._normalize(a_gpu)
+        # Operands are never written to, so a can be returned without a copy.
+        if a_bits < b_bits:
             return cp.array([0], dtype=cp.uint32), a
-        if cmp == 0:
-            return cp.array([1], dtype=cp.uint32), cp.array([0], dtype=cp.uint32)
+        if len(a) <= _DIV_NEWTON_THRESHOLD_LIMBS:
+            q, r = divmod(self._to_int(a), self._to_int(b))
+            return self._from_int(q), self._from_int(r)
+        if a_bits == b_bits:  # the quotient is 0 or 1
+            if self._compare(a, b) < 0:
+                return cp.array([0], dtype=cp.uint32), a
+            return cp.array([1], dtype=cp.uint32), self._trim(self.sub(a, b))
 
-        # a is trimmed and a > b >= 1, so a is non-zero: its bit length needs no
-        # re-trim, just the top limb's bit_length (one unavoidable read).
-        a_bits = (len(a) - 1) * 32 + int(a[-1]).bit_length()
+        # q0 = floor(a_top * x / 2^p) with one spare limb of precision.  x is low
+        # by less than 4 and a < 2^(p-32); the dropped limbs of a are worth less
+        # than 2^-32.  So a/b - 2^-29 - 1 < q0 <= a/b: q0 is exact or 1 too low.
+        p_limbs = len(a) + 1
+        x = self._reciprocal(b, b_bits, 32 * p_limbs)
+        drop = max(0, len(b) - 2)
+        q0 = self._trim(self.mul(a[drop:], x)[p_limbs - drop:])
 
-        # p = smallest multiple of 32 that is >= a_bits.
-        # With p >= a_bits, the approximation q0 satisfies q-1 <= q0 <= q,
-        # so at most one correction is needed after the main computation.
-        p_limbs = (a_bits + 31) // 32
-        p = p_limbs * 32
-
-        # Compute reciprocal x = floor(2^p / b).  Below the threshold, Python's
-        # big-int // is faster than launching ~25 GPU NTT muls; above it the
-        # GPU Newton path wins by a wide margin.
-        x = self._reciprocal(b, p)
-
-        # q0 = floor(a * x / 2^p)
-        # Since p = p_limbs * 32, the right-shift is a free array slice (little-endian).
-        ax = self.mul(a, x)
-        if len(ax) <= p_limbs:
-            # Should not happen when a >= b, but handle defensively.
-            q0 = cp.array([0], dtype=cp.uint32)
-        else:
-            q0 = self._trim(ax[p_limbs:])
-
-        # r = a - q0 * b  (always >= 0 since q0 <= floor(a/b))
-        q0b = self.mul(q0, b)
-        r = self.sub(a, q0b)
-
-        # q0 may be off by 1 (too low): if r >= b, correct once.
+        # 0 <= a - q0*b < 2b, so the low len(b)+1 limbs determine it.
+        n_r = len(b) + 1
+        r = self.sub(a[:n_r], self.mul(q0, b)[:n_r])
         if self._compare(r, b) >= 0:
             r = self.sub(r, b)
-            q0 = self.add(q0, self._one)
-
-        return self._trim(q0), self._trim(r)
+            q0 = self._trim(self.add(q0, self._one))
+        return q0, self._trim(r)
 
     def floordiv(self, a_gpu, b_gpu):
         q, _ = self.divmod(a_gpu, b_gpu)

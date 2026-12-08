@@ -1,6 +1,8 @@
 import pytest
 import random
 import cupy as cp
+import numpy as np
+from tabai_gpu import core
 from tabai_gpu.core import GPUBigInt
 from tabai_gpu.utils import int_to_gpu, gpu_to_int
 from tabai_gpu.tabai_int import TabaiInt
@@ -1005,52 +1007,172 @@ class TestDivmodNewtonPath:
         assert gpu_to_int(r) == 0
 
 
-class TestNewtonRampTrimGate:
-    """The Newton ramp normalises each step's width one of two ways depending on
-    _NEWTON_RAMP_TRIM_LIMBS: a deterministic sync-free top slice (small x) or a
-    _trim (large x).  Force each branch via the gate and require both to agree
-    with Python's exact divmod — including the power-of-two divisor edge, where
-    b_trunc is a bare power of two and the deterministic slice must keep the full
-    q_field//32 + 2 limbs (a tighter width would drop the top bit)."""
+class TestNewtonReciprocal:
+    """GPUBigInt._reciprocal promises 0.5 <= 2^p/b - x < 4 at every step.  A small
+    seed forces many Newton steps at sizes where Python can check the bound."""
 
-    # gate=0 forces every ramp step through _trim; a huge gate forces every step
-    # through the deterministic slice.  Both must be exact.
-    @pytest.mark.parametrize("gate", [0, 10**9])
+    @pytest.mark.parametrize("seed_bits", [70, 200, 4096])
+    def test_error_bound(self, calc, monkeypatch, seed_bits):
+        monkeypatch.setattr("tabai_gpu.core._DIV_SEED_BITS", seed_bits)
+        rng = random.Random(seed_bits)
+        for n_b in [1, 2, 31, 32, 33, 63, 64, 65, 95, 96, 97, 1000, 1023, 1024, 1025, 5000]:
+            top = 1 << (n_b - 1)
+            divisors = {top, 2 * top - 1, top | 1, top | (top >> 1),
+                        top | rng.getrandbits(n_b), top | rng.getrandbits(n_b) >> (n_b // 2)}
+            for b in divisors:
+                for extra in [32, 33, 64, 100, 700, 2047, 6000]:
+                    p = (n_b + extra + 31) // 32 * 32
+                    x = gpu_to_int(calc._reciprocal(int_to_gpu(b), n_b, p))
+                    error = (1 << p) - x * b        # (2^p/b - x) * b
+                    assert b <= 2 * error and error < 4 * b, (n_b, b, p)
+
     @pytest.mark.parametrize("a_bits,b_bits", [
-        (400_000, 200_000),   # generic Newton-size divmod
-        (400_000, 200_001),   # b_bits % 32 == 1  → q_field % 32 == 31 alignment
+        (400_000, 200_000), (400_000, 200_001), (1 << 19, 1 << 18),
+        (400_000, 1), (400_000, 33), (400_000, 64), (400_000, 399_967),
     ], ids=lambda v: f"{v}")
-    def test_both_branches_match_python(self, calc, monkeypatch, gate, a_bits, b_bits):
-        monkeypatch.setattr("tabai_gpu.core._NEWTON_RAMP_TRIM_LIMBS", gate)
-        random.seed(a_bits * 31 + b_bits + gate)
-        a = _rand_bits(a_bits) | (1 << (a_bits - 1))
-        b = _rand_bits(b_bits) | (1 << (b_bits - 1))
-        q, r = calc.divmod(int_to_gpu(a), int_to_gpu(b))
-        assert gpu_to_int(q) == a // b
-        assert gpu_to_int(r) == a % b
+    def test_divisor_shapes(self, calc, a_bits, b_bits):
+        rng = random.Random(a_bits * 31 + b_bits)
+        a = rng.getrandbits(a_bits) | (1 << (a_bits - 1))
+        top = 1 << (b_bits - 1)
+        for b in {top, 2 * top - 1, top | rng.getrandbits(b_bits)}:
+            q = a // b
+            # q*b - 1, q*b and q*b + b - 1 sit on either side of a quotient step.
+            for n in (a, q * b - 1, q * b, q * b + b - 1):
+                gq, gr = calc.divmod(int_to_gpu(n), int_to_gpu(b))
+                assert (gpu_to_int(gq), gpu_to_int(gr)) == divmod(n, b)
 
-    @pytest.mark.parametrize("gate", [0, 10**9])
-    def test_power_of_two_divisor_both_branches(self, calc, monkeypatch, gate):
-        monkeypatch.setattr("tabai_gpu.core._NEWTON_RAMP_TRIM_LIMBS", gate)
-        a = _rand_bits(400_000) | (1 << 399_999)
-        b = 1 << 200_001          # power of two, b.bit_length() % 32 == 2
-        q, r = calc.divmod(int_to_gpu(a), int_to_gpu(b))
-        assert gpu_to_int(q) == a // b
-        assert gpu_to_int(r) == a % b
+    def test_equal_bit_lengths(self, calc):
+        b = (1 << 399_999) + 12345
+        for a, expected in [(b, (1, 0)), (b - 1, (0, b - 1)), (b + 1, (1, 1))]:
+            q, r = calc.divmod(int_to_gpu(a), int_to_gpu(b))
+            assert (gpu_to_int(q), gpu_to_int(r)) == expected
 
-    def test_gate_choice_does_not_change_result(self, calc, monkeypatch):
-        """The deterministic slice and _trim must produce identical quotients."""
-        random.seed(20260706)
-        a = _rand_bits(600_000) | (1 << 599_999)
-        b = _rand_bits(300_000) | (1 << 299_999)
-        ga = int_to_gpu(a)
-        gb = int_to_gpu(b)
-        monkeypatch.setattr("tabai_gpu.core._NEWTON_RAMP_TRIM_LIMBS", 0)
-        q_trim, r_trim = calc.divmod(ga, gb)
-        monkeypatch.setattr("tabai_gpu.core._NEWTON_RAMP_TRIM_LIMBS", 10**9)
-        q_det, r_det = calc.divmod(ga, gb)
-        assert gpu_to_int(q_trim) == gpu_to_int(q_det) == a // b
-        assert gpu_to_int(r_trim) == gpu_to_int(r_det) == a % b
+    def test_untrimmed_operands(self, calc):
+        pad = cp.zeros(300, dtype=cp.uint32)
+        a, b = (1 << 400_000) - 3, (1 << 100_000) + 7
+        ga = cp.concatenate([int_to_gpu(a), pad])
+        gb = cp.concatenate([int_to_gpu(b), pad])
+        q, r = calc.divmod(ga, gb)
+        assert (gpu_to_int(q), gpu_to_int(r)) == divmod(a, b)
+
+
+class TestProductCarries:
+    """Column sums -> limbs, including carries that ripple across scan blocks."""
+
+    @pytest.mark.parametrize("la,lb", [(1, 1), (1, 2), (2, 1), (1, 600), (255, 1), (128, 128),
+                                       (256, 1), (300, 300), (700, 13)])
+    def test_schoolbook_and_ntt_agree_with_python(self, calc, la, lb):
+        rng = random.Random(la * 1000 + lb)
+        ones_a, ones_b = (1 << 32 * la) - 1, (1 << 32 * lb) - 1
+        pairs = [(ones_a, ones_b), (ones_a, 1), (1, ones_b), (0, ones_b),
+                 (1 << (32 * la - 1), ones_b), (rng.getrandbits(32 * la), rng.getrandbits(32 * lb))]
+        for a, b in pairs:
+            ga = cp.asarray(np.frombuffer(a.to_bytes(4 * la, "little"), dtype=np.uint32))
+            gb = cp.asarray(np.frombuffer(b.to_bytes(4 * lb, "little"), dtype=np.uint32))
+            for product in (calc._mul_schoolbook(ga, gb), calc._mul_ntt(ga, gb)):
+                assert len(product) == la + lb
+                assert gpu_to_int(product) == a * b
+
+    @pytest.mark.parametrize("la,lb,ntt", [
+        (6016, 6016, False), (6017, 6017, True),      # la*lb decides
+        (1024, 40_000, False), (40_000, 1024, False),  # the short operand decides
+        (1025, 40_000, True), (40_000, 1025, True),
+    ])
+    def test_dispatch(self, calc, monkeypatch, la, lb, ntt):
+        used = []
+        for name in ("_mul_ntt", "_mul_schoolbook"):
+            def spy(*args, _name=name, _original=getattr(calc, name), **kwargs):
+                used.append(_name)
+                return _original(*args, **kwargs)
+            monkeypatch.setattr(calc, name, spy)
+        a, b = (1 << 32 * la) - 1, (1 << 32 * lb) - 1
+        assert gpu_to_int(calc.mul(int_to_gpu(a), int_to_gpu(b))) == a * b
+        assert used == ["_mul_ntt" if ntt else "_mul_schoolbook"]
+
+    def test_maximal_columns(self, calc):
+        """Column sums far above what a product can reach (up to 2^64 - 1)."""
+        n_limbs = 600
+        n_cols = 2 * n_limbs - 1
+        for value in [(1 << 64) - 1, (1 << 48) - 1, 0xFFFF, 0xFFFFFFFF]:
+            columns = cp.full(n_cols, value, dtype=cp.uint64)
+            actual = gpu_to_int(calc._finish_product(
+                core._columns16_to_limbs_kernel, columns, n_cols, n_limbs))
+            expected = sum(value << (16 * i) for i in range(n_cols))
+            assert actual == expected % (1 << (32 * n_limbs))
+
+    def test_oversized_ntt_is_rejected(self, calc):
+        class Huge:  # length only: the check must run before any allocation
+            def __len__(self): return 1 << 29
+            def view(self, dtype): return range(1 << 30)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(cp, "ascontiguousarray", lambda a: a)
+            with pytest.raises(ValueError, match="index range"):
+                calc._mul_ntt(Huge(), Huge())
+
+
+class TestTrim:
+    @pytest.mark.parametrize("n", [1, 255, 256, 257, 512, 513, 2000])
+    def test_every_region(self, calc, n):
+        for last in {-1, 0, 1, n // 2, n - 257, n - 256, n - 255, n - 1}:
+            if not -1 <= last < n:
+                continue
+            limbs = cp.zeros(n, dtype=cp.uint32)
+            if last >= 0:
+                limbs[:last + 1] = 1
+            trimmed, is_zero = calc._trim_z(limbs)
+            assert len(trimmed) == max(1, last + 1)
+            assert is_zero == (last < 0)
+
+    @pytest.mark.parametrize("n", [1, 255, 256, 257, 511, 512, 513, 767, 768, 769, 3000])
+    def test_trimmed_arithmetic(self, calc, n):
+        """Results that end in the last, second-to-last or an earlier block."""
+        top = 1 << (32 * n - 1)
+        for length in {0, 1, n // 2, n - 513, n - 512, n - 511, n - 257, n - 256, n - 255, n - 1}:
+            if not 0 <= length < n:
+                continue
+            small = (1 << 32 * length) - 1            # exactly `length` limbs
+            result, is_zero = calc.sub_trimmed(int_to_gpu(top + small), int_to_gpu(top))
+            assert gpu_to_int(result) == small
+            assert len(result) == max(1, length) and is_zero == (small == 0)
+        ones = (1 << 32 * n) - 1
+        for a, b in [(ones, 1), (ones, ones), (top, 1)]:
+            for op, expected in [(calc.add_trimmed, a + b), (calc.mul_trimmed, a * b)]:
+                result, is_zero = op(int_to_gpu(a), int_to_gpu(b))
+                assert gpu_to_int(result) == expected and not is_zero
+                assert len(result) == (expected.bit_length() + 31) // 32
+
+    def test_small_result_releases_large_buffer(self, calc):
+        limbs = cp.zeros(1 << 20, dtype=cp.uint32)
+        limbs[0] = 7
+        trimmed = calc._trim(limbs)
+        assert gpu_to_int(trimmed) == 7
+        assert trimmed.base is None
+
+
+def test_engine_survives_out_of_memory(calc, monkeypatch):
+    """A failed buffer growth must not leave the engine with mismatched buffers."""
+    large = int_to_gpu((1 << 400_000) - 1)
+    other = int_to_gpu((1 << 400_000) - 3)
+    real_empty = cp.empty
+    for failing_call in range(1, 8):
+        engine = GPUBigInt()
+        calls = 0
+
+        def flaky(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == failing_call:
+                raise MemoryError("simulated")
+            return real_empty(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(core.cp, "empty", flaky)
+            try:
+                engine._mul_ntt(large, other)
+            except MemoryError:
+                pass
+        a, b = (1 << 300_000) - 1, (1 << 299_999) + 5
+        assert gpu_to_int(engine._mul_ntt(int_to_gpu(a), int_to_gpu(b))) == a * b
 
 
 def _rand_bits(n: int) -> int:

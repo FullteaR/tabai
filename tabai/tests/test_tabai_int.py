@@ -1,6 +1,8 @@
 import pytest
 import random
+import threading
 from tabai_gpu import TabaiInt
+from tabai_gpu.core import GPUBigInt
 
 import sys
 sys.set_int_max_str_digits(0)
@@ -524,3 +526,65 @@ class TestReprEdgeCases:
     def test_repr_large(self):
         val = 10**100
         assert repr(TabaiInt(val)) == f"TabaiInt({val})"
+
+
+# =========================================================================
+# Truthiness, trivial and small-base powers, threads
+# =========================================================================
+
+def test_bool():
+    assert not TabaiInt(0)
+    assert not TabaiInt(5) - 5
+    assert TabaiInt(1) and TabaiInt(-1) and TabaiInt(1 << 100)
+    a, b = TabaiInt(48), TabaiInt(36)
+    while b:
+        a, b = b, a % b
+    assert a == 12
+
+
+@pytest.mark.parametrize("base", [0, 1, -1])
+@pytest.mark.parametrize("exponent", [2, 3, 10**9, 10**9 + 1, 1 << 400])
+def test_pow_trivial_base_huge_exponent(base, exponent):
+    assert (TabaiInt(base) ** exponent).to_cpu() == base ** (2 + exponent % 2)
+
+
+@pytest.mark.parametrize("base", [2, 3, -3, 255, 65536, 2**32 - 1, 2**32, 2**64 - 1, 2**64,
+                                  -(2**64 + 1), 2**96 - 1, 2**95])
+def test_pow_products_stay_tight(base, monkeypatch):
+    """Intermediates must not carry limbs the value cannot occupy."""
+    widest = 0
+    original = GPUBigInt.mul
+
+    def spy(self, x, y):
+        nonlocal widest
+        widest = max(widest, len(x), len(y))
+        return original(self, x, y)
+
+    monkeypatch.setattr(GPUBigInt, "mul", spy)
+    for exponent in [2, 5, 31, 32, 33, 255, 256, 1000, 1023]:
+        widest = 0
+        result = TabaiInt(base) ** exponent
+        assert result.to_cpu() == base ** exponent
+        assert widest <= len(result._gpu) + 1
+
+
+def test_threads_do_not_share_scratch():
+    """Threads share CuPy's default stream but must not share engine scratch."""
+    errors = []
+
+    def work(seed):
+        rng = random.Random(seed)
+        try:
+            for _ in range(100):
+                a, b = rng.getrandbits(rng.choice([40, 9000])), rng.getrandbits(3000) | 1
+                if (TabaiInt(a) * b + a).to_cpu() != a * b + a:
+                    errors.append((a, b))
+        except Exception as error:
+            errors.append(error)
+
+    threads = [threading.Thread(target=work, args=(seed,)) for seed in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors

@@ -7,7 +7,7 @@ import numpy as np
 
 from .core import (
     GPUBigInt, _BLOCK, _GL_P, _GL_PRIMITIVE_ROOT, _GL_PREAMBLE,
-    _distributed_multiplier, _ntt_pointwise_scale_kernel,
+    _columns16_to_limbs_kernel, _distributed_multiplier, _ntt_pointwise_scale_kernel,
 )
 
 # Pipeline host staging above one chunk; buffers stay pinned until upload.
@@ -53,7 +53,7 @@ void shard_stage(unsigned long long* a, const unsigned long long* partner,
 
 
 # With two ranks, finish the last inverse butterfly directly into the primary
-# carry buffer. Only rank 1 -> rank 0 is transferred; there is no return trip
+# column buffer. Only rank 1 -> rank 0 is transferred; there is no return trip
 # to rank 1 followed by a second gather of those same coefficients.
 _gather_inverse_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
 extern "C" __global__
@@ -77,12 +77,12 @@ def _layout(la, lb, ranks):
         raise ValueError("nonempty operands and a power-of-two rank count required")
     n_a, n_b = 2 * la, 2 * lb
     if min(n_a, n_b) * 65535**2 >= 1 << 63:
-        raise ValueError("convolution coefficients exceed the int64 carry bound")
+        raise ValueError("convolution coefficients exceed the 2**63 column-sum bound")
     n_conv = n_a + n_b - 1
     n = max(ranks, 1 << (n_conv - 1).bit_length())
     if n > 1 << 32:
         raise ValueError("NTT length exceeds the Goldilocks limit of 2**32")
-    # Existing carry kernels and local NTT kernels take signed int lengths.
+    # The carry and local NTT kernels take signed int lengths.
     if n_conv + 1 >= 1 << 31 or n // ranks >= 1 << 31:
         raise ValueError("operand size exceeds the current CUDA kernel index range")
     return n_a, n_b, n_conv, n, n // ranks
@@ -277,13 +277,12 @@ class _DistributedMultiplier:
             self._copy(lower.exchange[:size], upper.a[:size], lower.stream)
             w = lower.twiddles(size, size, 0, inverse=True)
         lower.stream.synchronize()
-        engine._ensure_carry_capacity(n_conv + 1)
-        ping = engine._carry_ping[:n_conv + 1]
+        columns = engine._scratch("_columns_buf", n_conv)
         _gather_inverse_kernel(
             ((size + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-            (lower.a, lower.exchange, w, ping, size, n_conv))
+            (lower.a, lower.exchange, w, columns, size, n_conv))
         caller_stream.synchronize()  # release rank buffers before scope exit/reuse
-        return ping
+        return columns
 
     def _cross_stage(self, name, size, half, inverse):
         distance = half // size
@@ -330,12 +329,12 @@ class _DistributedMultiplier:
         if (cp.cuda.runtime.getDevice() != primary or engine.device_id != primary
                 or a.device.id != primary or b.device.id != primary):
             raise ValueError("operands, engine and current device must use devices[0]")
-        n_a, n_b, n_conv, n, size = _layout(len(a), len(b), len(self.ranks))
+        _, _, n_conv, n, size = _layout(len(a), len(b), len(self.ranks))
         square = a is b
         a_ch = cp.ascontiguousarray(a).view(cp.uint16)
         b_ch = a_ch if square else cp.ascontiguousarray(b).view(cp.uint16)
         caller_stream = cp.cuda.get_current_stream()
-        caller_stream.synchronize()  # inputs and prior uses of the carry buffer
+        caller_stream.synchronize()  # inputs and prior uses of the column buffer
         try:
             for rank in self.ranks:
                 with cp.cuda.Device(rank.device_id), rank.stream:
@@ -350,26 +349,21 @@ class _DistributedMultiplier:
                         ((size + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
                         (rank.a, rank.a if square else rank.b, inv_n, size))
             if len(self.ranks) == 2:
-                ping = self._inverse_two(engine, n_conv, size, caller_stream)
+                columns = self._inverse_two(engine, n_conv, size, caller_stream)
             else:
                 self._inverse("a", n, size)
                 self.synchronize()
 
                 # Gather only the linear convolution, discarding zero padding.
-                # Coefficients below 2**63 have the same int64/uint64 bit pattern.
-                engine._ensure_carry_capacity(n_conv + 1)
-                ping = engine._carry_ping[:n_conv + 1]
+                columns = engine._scratch("_columns_buf", n_conv)
                 for i, rank in enumerate(self.ranks):
                     start = i * size
                     count = max(0, min(size, n_conv - start))
                     if count:
-                        self._copy(ping[start:start + count].view(cp.uint64),
-                                   rank.a[:count], caller_stream)
+                        self._copy(columns[start:start + count], rank.a[:count], caller_stream)
                 caller_stream.synchronize()
-            ping[n_conv] = 0
-            max_bits = 32 + min(n_a, n_b).bit_length()
-            ping = engine._resolve_carries(n_conv + 1, 16, max_bits)
-            result = engine._recombine_chunks(ping, n_conv + 1, 16, len(a) + len(b))
+            result = engine._finish_product(
+                _columns16_to_limbs_kernel, columns, n_conv, len(a) + len(b))
             self.multiplications += 1
             return result
         except BaseException:
