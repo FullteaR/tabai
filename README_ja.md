@@ -120,8 +120,14 @@ python3 tabai/benchmarks/benchmark.py --backends python gmpy2 --bits 1000 10000
 | ファイル | 役割 |
 | --- | --- |
 | [tabai_int.py](tabai/src/tabai_gpu/tabai_int.py) | 公開クラス `TabaiInt`、符号管理、演算子、Python `int` との相互運用 |
-| [core.py](tabai/src/tabai_gpu/core.py) | `GPUBigInt` と CUDA カーネル、作業バッファ・NTT テーブルの再利用 |
+| [core.py](tabai/src/tabai_gpu/core.py) | 以下の部品を組み立てて 1 つのエンジンにする `GPUBigInt` |
+| [addition.py](tabai/src/tabai_gpu/addition.py), [carry.py](tabai/src/tabai_gpu/carry.py) | 加減算と桁上がりの解決 |
+| [multiplication.py](tabai/src/tabai_gpu/multiplication.py), [columns.py](tabai/src/tabai_gpu/columns.py) | 乗算方式の選択、列の和から桁への変換 |
+| [ntt.py](tabai/src/tabai_gpu/ntt.py), [goldilocks.py](tabai/src/tabai_gpu/goldilocks.py) | NTT とその素数体 |
+| [division.py](tabai/src/tabai_gpu/division.py), [power.py](tabai/src/tabai_gpu/power.py) | Newton 法の除算、スライディングウィンドウ法の累乗 |
+| [limbs.py](tabai/src/tabai_gpu/limbs.py), [runtime.py](tabai/src/tabai_gpu/runtime.py) | 先頭ゼロの除去と比較、カーネル起動と作業バッファ |
 | [multi_gpu.py](tabai/src/tabai_gpu/multi_gpu.py) | NTT の GPU 間分割と `multi_gpu` コンテキストマネージャ |
+| [transfer.py](tabai/src/tabai_gpu/transfer.py) | GPU 間のコピー（P2P またはホストメモリ経由） |
 | [utils.py](tabai/src/tabai_gpu/utils.py) | Python 整数と GPU 配列の相互変換 |
 
 絶対値は下位桁から並ぶ `uint32` 配列として GPU に保持し、符号は Python 側で管理します。

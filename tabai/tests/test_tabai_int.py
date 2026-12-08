@@ -2,7 +2,7 @@ import pytest
 import random
 import threading
 from tabai_gpu import TabaiInt
-from tabai_gpu.core import GPUBigInt
+from tabai_gpu.multiplication import Multiplier
 
 import sys
 sys.set_int_max_str_digits(0)
@@ -553,14 +553,14 @@ def test_pow_trivial_base_huge_exponent(base, exponent):
 def test_pow_products_stay_tight(base, monkeypatch):
     """Intermediates must not carry limbs the value cannot occupy."""
     widest = 0
-    original = GPUBigInt.mul
+    original = Multiplier.mul
 
     def spy(self, x, y):
         nonlocal widest
         widest = max(widest, len(x), len(y))
         return original(self, x, y)
 
-    monkeypatch.setattr(GPUBigInt, "mul", spy)
+    monkeypatch.setattr(Multiplier, "mul", spy)
     for exponent in [2, 5, 31, 32, 33, 255, 256, 1000, 1023]:
         widest = 0
         result = TabaiInt(base) ** exponent

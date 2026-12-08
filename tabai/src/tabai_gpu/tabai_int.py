@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import math
+import functools
 import threading
 
 import cupy as cp
@@ -8,10 +8,9 @@ import cupy as cp
 from .core import GPUBigInt
 from .utils import int_to_gpu, gpu_to_int
 
-# Scratch and scalar constants must belong to the active device and stream.
-# Threads share CuPy's default stream, so engines are also per thread: otherwise
-# two threads would overwrite each other's scratch and get wrong results.
-# Lazy creation also avoids binding the whole module to the import-time GPU.
+# Not one engine per device: threads share CuPy's default stream and would overwrite
+# each other's scratch.  Not created on import: that would bind it to the GPU that
+# happens to be current then.
 _local = threading.local()
 
 
@@ -24,184 +23,122 @@ def _get_engine() -> GPUBigInt:
     return engine
 
 
-def _arr_is_zero(gpu: cp.ndarray) -> bool:
-    # For a trimmed magnitude, len > 1 is always non-zero, so the (syncing)
-    # single-element read only fires for a lone limb.
-    return len(gpu) == 1 and int(gpu[0]) == 0
+def _is_zero_magnitude(trimmed: cp.ndarray) -> bool:
+    return len(trimmed) == 1 and int(trimmed[0]) == 0
 
 
-def _mag_cmp(a_gpu: cp.ndarray, b_gpu: cp.ndarray) -> int:
-    """Compare two *trimmed* magnitudes.  Because a trimmed value's top limb is
-    non-zero, a limb-count mismatch alone decides the comparison — skipping the
-    compare-kernel launch/sync.  Equal lengths fall back to the engine compare.
-    (Engine ``_compare`` also has untrimmed callers, so this shortcut lives only
-    at the TabaiInt layer where the trimmed invariant always holds.)"""
-    la, lb = len(a_gpu), len(b_gpu)
-    if la != lb:
-        return 1 if la > lb else -1
-    return _get_engine()._compare(a_gpu, b_gpu)
+# The length shortcut is not in the engine's compare: that also gets untrimmed operands.
+def _compare_magnitudes(a: cp.ndarray, b: cp.ndarray) -> int:
+    if len(a) != len(b):
+        return 1 if len(a) > len(b) else -1
+    return _get_engine().compare(a, b)
+
+
+def _with_tabai_operand(method):
+    @functools.wraps(method)
+    def wrapper(self, other):
+        if not isinstance(other, TabaiInt):
+            if not isinstance(other, int):
+                return NotImplemented
+            other = TabaiInt(other)
+        return method(self, other)
+    return wrapper
 
 
 class TabaiInt:
-    def __init__(self, value: int | cp.ndarray, sign: int = 1, *,
-                 _trimmed: bool = False, _zero: bool | None = None):
+    def __init__(self, value: int | cp.ndarray, sign: int = 1):
         if isinstance(value, cp.ndarray):
-            if _trimmed:
-                self._gpu = value
-                self._zero = _zero            # None => compute lazily on demand
-            else:
-                # Trimming already yields zero-ness for free.
-                self._gpu, self._zero = _get_engine()._trim_z(value)
-            self._sign = sign
+            gpu, zero = _get_engine().trim(value)
         else:
-            self._sign = -1 if value < 0 else 1
-            self._gpu = int_to_gpu(value)
-            self._zero = (value == 0)
-        # Zero's canonical sign is +1.  A +sign value is already canonical, so
-        # only a negative sign can need flipping — letting positive results skip
-        # the (possibly syncing) zero test entirely.
-        if self._sign != 1 and self._is_zero():
+            sign = -1 if value < 0 else 1
+            gpu, zero = int_to_gpu(value), value == 0
+        self._assign(gpu, zero, sign)
+
+    # Not through __init__: it would trim again, at the cost of a launch and a sync.
+    @staticmethod
+    def _from_trimmed(gpu: cp.ndarray, zero: bool | None, sign: int) -> TabaiInt:
+        result = TabaiInt.__new__(TabaiInt)
+        result._assign(gpu, zero, sign)
+        return result
+
+    def _assign(self, gpu: cp.ndarray, zero: bool | None, sign: int) -> None:
+        self._gpu = gpu
+        self._zero = zero
+        self._sign = sign
+        # Not checked for positive values: an unknown zero flag costs a GPU->CPU sync.
+        if sign != 1 and self._is_zero():
             self._sign = 1
 
     def _is_zero(self) -> bool:
-        z = self._zero
-        if z is None:
-            z = _arr_is_zero(self._gpu)
-            self._zero = z
-        return z
+        if self._zero is None:
+            self._zero = _is_zero_magnitude(self._gpu)
+        return self._zero
 
     def __bool__(self) -> bool:
         return not self._is_zero()
-
-    @staticmethod
-    def _coerce(other: TabaiInt | int) -> TabaiInt:
-        if isinstance(other, TabaiInt):
-            return other
-        if isinstance(other, int):
-            return TabaiInt(other)
-        return NotImplemented
 
     def to_cpu(self) -> int:
         val = gpu_to_int(self._gpu)
         return val if self._sign == 1 else -val
 
+    def __repr__(self) -> str:
+        return f"TabaiInt({self.to_cpu()})"
+
+    # Unary operators do not copy the magnitude: nothing writes to it after construction.
     def __neg__(self) -> TabaiInt:
-        # Magnitude arrays are immutable after construction (every kernel writes
-        # a fresh output or engine-owned scratch, never an operand), so the
-        # sign-flipped view can safely alias self._gpu without a copy.
-        if self._is_zero():
-            return TabaiInt(self._gpu, 1, _trimmed=True, _zero=True)
-        return TabaiInt(self._gpu, -self._sign, _trimmed=True, _zero=False)
+        return self._from_trimmed(self._gpu, self._is_zero(), -self._sign)
 
     def __abs__(self) -> TabaiInt:
-        # Same immutability invariant as __neg__: share, don't copy.
-        return TabaiInt(self._gpu, 1, _trimmed=True, _zero=self._zero)
+        return self._from_trimmed(self._gpu, self._zero, 1)
 
+    @_with_tabai_operand
     def __add__(self, other: TabaiInt | int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        if self._sign == other._sign:
-            result, z = _get_engine().add_trimmed(self._gpu, other._gpu)
-            return TabaiInt(result, self._sign, _trimmed=True, _zero=z)
-        cmp = _mag_cmp(self._gpu, other._gpu)
-        if cmp == 0:
-            return TabaiInt(0)
-        if cmp > 0:
-            result, z = _get_engine().sub_trimmed(self._gpu, other._gpu)
-            return TabaiInt(result, self._sign, _trimmed=True, _zero=z)
-        result, z = _get_engine().sub_trimmed(other._gpu, self._gpu)
-        return TabaiInt(result, other._sign, _trimmed=True, _zero=z)
+        return self._add_with_sign(other, other._sign)
 
+    # Not self + (-other): negating may need a GPU->CPU sync.
+    @_with_tabai_operand
     def __sub__(self, other: TabaiInt | int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        # Equivalent to self + (-other), but inlined so other._gpu is not copied.
-        if self._sign != other._sign:
-            result, z = _get_engine().add_trimmed(self._gpu, other._gpu)
-            return TabaiInt(result, self._sign, _trimmed=True, _zero=z)
-        cmp = _mag_cmp(self._gpu, other._gpu)
-        if cmp == 0:
-            return TabaiInt(0)
-        if cmp > 0:
-            result, z = _get_engine().sub_trimmed(self._gpu, other._gpu)
-            return TabaiInt(result, self._sign, _trimmed=True, _zero=z)
-        result, z = _get_engine().sub_trimmed(other._gpu, self._gpu)
-        return TabaiInt(result, -other._sign, _trimmed=True, _zero=z)
+        return self._add_with_sign(other, -other._sign)
 
+    def _add_with_sign(self, other: TabaiInt, other_sign: int) -> TabaiInt:
+        engine = _get_engine()
+        if self._sign == other_sign:
+            return self._from_trimmed(*engine.add_trimmed(self._gpu, other._gpu), self._sign)
+        order = _compare_magnitudes(self._gpu, other._gpu)
+        if order == 0:
+            return TabaiInt(0)
+        if order > 0:
+            return self._from_trimmed(*engine.sub_trimmed(self._gpu, other._gpu), self._sign)
+        return self._from_trimmed(*engine.sub_trimmed(other._gpu, self._gpu), other_sign)
+
+    @_with_tabai_operand
     def __mul__(self, other: TabaiInt | int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
         if self._is_zero() or other._is_zero():
             return TabaiInt(0)
-        result, z = _get_engine().mul_trimmed(self._gpu, other._gpu)
-        return TabaiInt(result, self._sign * other._sign, _trimmed=True, _zero=z)
+        return self._from_trimmed(*_get_engine().mul_trimmed(self._gpu, other._gpu),
+                                  self._sign * other._sign)
 
-    def __floordiv__(self, other: TabaiInt | int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        q, _ = divmod(self, other)
-        return q
-
-    def __mod__(self, other: TabaiInt | int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        _, r = divmod(self, other)
-        return r
-
+    @_with_tabai_operand
     def __divmod__(self, other: TabaiInt | int) -> tuple[TabaiInt, TabaiInt]:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        q_gpu, r_gpu = _get_engine().divmod(self._gpu, other._gpu)
-        # q_gpu, r_gpu are trimmed magnitudes from the engine.
-        if _arr_is_zero(r_gpu):
-            q_zero = _arr_is_zero(q_gpu)
-            sign = 1 if q_zero else self._sign * other._sign
-            return TabaiInt(q_gpu, sign, _trimmed=True, _zero=q_zero), TabaiInt(0)
+        engine = _get_engine()
+        q, r = engine.divmod(self._gpu, other._gpu)
+        if _is_zero_magnitude(r):
+            return (self._from_trimmed(q, _is_zero_magnitude(q), self._sign * other._sign),
+                    TabaiInt(0))
         if self._sign == other._sign:
-            # r is non-zero here; q may still be zero (dividend < divisor), so
-            # leave q's zero flag lazy rather than asserting it.
-            return (TabaiInt(q_gpu, 1, _trimmed=True),
-                    TabaiInt(r_gpu, self._sign, _trimmed=True, _zero=False))
-        q_adj = _get_engine().add(q_gpu, _get_engine()._one)
-        r_adj = _get_engine().sub(other._gpu, r_gpu)
-        return TabaiInt(q_adj, -1), TabaiInt(r_adj, other._sign)
+            return self._from_trimmed(q, None, 1), self._from_trimmed(r, False, self._sign)
+        q, r = engine.add(q, engine.one), engine.sub(other._gpu, r)
+        return TabaiInt(q, -1), TabaiInt(r, other._sign)
 
-    def __radd__(self, other: int) -> TabaiInt:
-        return self.__add__(other)
+    @_with_tabai_operand
+    def __floordiv__(self, other: TabaiInt | int) -> TabaiInt:
+        return divmod(self, other)[0]
 
-    def __rsub__(self, other: int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        return other.__sub__(self)
+    @_with_tabai_operand
+    def __mod__(self, other: TabaiInt | int) -> TabaiInt:
+        return divmod(self, other)[1]
 
-    def __rmul__(self, other: int) -> TabaiInt:
-        return self.__mul__(other)
-
-    def __rfloordiv__(self, other: int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        return other.__floordiv__(self)
-
-    def __rmod__(self, other: int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        return other.__mod__(self)
-
-    def __rdivmod__(self, other: int) -> tuple[TabaiInt, TabaiInt]:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        return other.__divmod__(self)
-
+    # The exponent is not coerced: it is scanned on the host, so an int stays there.
     def __pow__(self, other: TabaiInt | int) -> TabaiInt:
         if isinstance(other, TabaiInt):
             exp = other.to_cpu()
@@ -214,132 +151,59 @@ class TabaiInt:
         if exp == 0:
             return TabaiInt(1)
         if exp == 1:
-            return TabaiInt(self._gpu, self._sign, _trimmed=True, _zero=self._zero)
-        calc = _get_engine()
-        base_gpu = self._gpu
-        result_sign = self._sign if exp & 1 else 1
-        # Upper bound on log2(|base|) from its top two limbs, in 2^-40 units.
-        top = gpu_to_int(base_gpu[-2:])
-        if len(base_gpu) == 1 and top <= 1:
-            return TabaiInt(result_sign * top)
-        low_limbs = max(0, len(base_gpu) - 2)
-        log2_base = ((32 * low_limbs << 40) + 1
-                     + math.ceil(math.log2(top + 1 if low_limbs else top) * (1 << 40)))
+            return self._from_trimmed(self._gpu, self._zero, self._sign)
+        return self._from_trimmed(*_get_engine().pow_trimmed(self._gpu, exp),
+                                  self._sign if exp & 1 else 1)
 
-        def mul(x, y, e):
-            """x * y == |base|**e, cut to the limbs that value can occupy.
+    def __radd__(self, other: int) -> TabaiInt:
+        return self.__add__(other)
 
-            A raw product keeps len(x) + len(y) limbs.  Left alone, the unused
-            top limbs double with every squaring (3**n would need n limbs).  The
-            bound is computed on the host, so this costs no GPU sync.
-            """
-            return calc.mul(x, y)[:(e * log2_base >> 40) // 32 + 1]
+    def __rmul__(self, other: int) -> TabaiInt:
+        return self.__mul__(other)
 
-        n_bits = exp.bit_length()
+    # Reflected methods do not use the operator itself: in a subclass that overrides one
+    # and calls super(), Python would dispatch straight back to the override.
+    @_with_tabai_operand
+    def __rsub__(self, other: int) -> TabaiInt:
+        return other.__sub__(self)
 
-        # Sliding-window exponent size.  k=1 collapses to plain left-to-right
-        # binary; larger k amortises more squarings per mul at the cost of
-        # 2^(k-1)-1 precompute muls.  Thresholds chosen near the breakeven
-        # 2^(k-1) ≈ n_bits/(k+1) - n_bits/(k+2).
-        if n_bits <= 8:
-            k = 1
-        elif n_bits <= 24:
-            k = 2
-        elif n_bits <= 70:
-            k = 3
-        elif n_bits <= 196:
-            k = 4
-        elif n_bits <= 540:
-            k = 5
-        else:
-            k = 6
+    @_with_tabai_operand
+    def __rfloordiv__(self, other: int) -> TabaiInt:
+        return other.__floordiv__(self)
 
-        if k == 1:
-            odd_powers = [base_gpu]
-        else:
-            base_sq = mul(base_gpu, base_gpu, 2)
-            odd_powers = [base_gpu]
-            for e in range(3, 1 << k, 2):
-                odd_powers.append(mul(odd_powers[-1], base_sq, e))
+    @_with_tabai_operand
+    def __rmod__(self, other: int) -> TabaiInt:
+        return other.__mod__(self)
 
-        # Left-to-right scan with sliding window.  The MSB is always 1, so the
-        # first iteration seeds result_gpu via odd_powers (skipping the wasteful
-        # "result=1, then mul by base" of the right-to-left form).
-        # exp >> (i + 1) is the exponent result_gpu currently stands for.
-        i = n_bits - 1
-        result_gpu = None
-        while i >= 0:
-            if not (exp >> i) & 1:
-                result_gpu = mul(result_gpu, result_gpu, exp >> i)
-                i -= 1
-                continue
-            lo = max(0, i - k + 1)
-            j = lo
-            while not (exp >> j) & 1:
-                j += 1
-            win_bits = i - j + 1
-            v = (exp >> j) & ((1 << win_bits) - 1)
-            if result_gpu is None:
-                result_gpu = odd_powers[(v - 1) >> 1]
-            else:
-                e = exp >> (i + 1)
-                for _ in range(win_bits):
-                    e *= 2
-                    result_gpu = mul(result_gpu, result_gpu, e)
-                result_gpu = mul(result_gpu, odd_powers[(v - 1) >> 1], e + v)
-            i = j - 1
+    @_with_tabai_operand
+    def __rdivmod__(self, other: int) -> tuple[TabaiInt, TabaiInt]:
+        return other.__divmod__(self)
 
-        return TabaiInt(result_gpu, result_sign)
-
+    @_with_tabai_operand
     def __rpow__(self, other: int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
         return other.__pow__(self)
 
-    def _cmp(self, other: TabaiInt) -> int:
+    def _compare(self, other: TabaiInt) -> int:
         if self._sign != other._sign:
-            return 1 if self._sign > other._sign else -1
-        cmp = _mag_cmp(self._gpu, other._gpu)
-        if self._sign == -1:
-            cmp = -cmp
-        return cmp
+            return self._sign
+        return self._sign * _compare_magnitudes(self._gpu, other._gpu)
 
+    @_with_tabai_operand
     def __eq__(self, other: object) -> bool:
-        coerced = self._coerce(other)
-        if coerced is NotImplemented:
-            return NotImplemented
-        return self._cmp(coerced) == 0
+        return self._compare(other) == 0
 
-    def __ne__(self, other: object) -> bool:
-        coerced = self._coerce(other)
-        if coerced is NotImplemented:
-            return NotImplemented
-        return self._cmp(coerced) != 0
-
+    @_with_tabai_operand
     def __lt__(self, other: TabaiInt | int) -> bool:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        return self._cmp(other) < 0
+        return self._compare(other) < 0
 
+    @_with_tabai_operand
     def __le__(self, other: TabaiInt | int) -> bool:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        return self._cmp(other) <= 0
+        return self._compare(other) <= 0
 
+    @_with_tabai_operand
     def __gt__(self, other: TabaiInt | int) -> bool:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        return self._cmp(other) > 0
+        return self._compare(other) > 0
 
+    @_with_tabai_operand
     def __ge__(self, other: TabaiInt | int) -> bool:
-        other = self._coerce(other)
-        if other is NotImplemented:
-            return NotImplemented
-        return self._cmp(other) >= 0
-
-    def __repr__(self) -> str:
-        return f"TabaiInt({self.to_cpu()})"
+        return self._compare(other) >= 0

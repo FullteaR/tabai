@@ -7,12 +7,11 @@ Layered from the ground up so a failure points at the smallest broken piece:
   3. gl_mulmod kernel           -- the 128->64 bit modular reduction in isolation
   4. forward/inverse round-trip -- NTT stages compose to identity * n
   5. forward vs Python oracle   -- stage indexing matches §3.3 exactly
-  6. _mul_ntt vs Python int     -- the whole path, incl. squaring / asymmetry
+  6. NTTMultiplier vs Python int -- the whole path, incl. squaring / asymmetry
   7. large-size exactness       -- the regime where float FFT lost precision
   8. engine reuse               -- buffer/pad staleness across differing sizes
 
-Tests 3-8 need a GPU (cupy + the NTT kernels in core.py); if the kernels are
-not present yet they are skipped, so this file is committable in Phase 0.
+Tests 3-8 need CuPy and a GPU.
 """
 
 import random
@@ -22,7 +21,7 @@ import sys
 sys.set_int_max_str_digits(0)
 
 # ---------------------------------------------------------------------------
-# Goldilocks constants (mirror core.py / doc §3.1)
+# Goldilocks constants (mirror goldilocks.py)
 # ---------------------------------------------------------------------------
 P = (1 << 64) - (1 << 32) + 1          # 0xFFFFFFFF00000001
 PRIMITIVE_ROOT = 7
@@ -169,28 +168,17 @@ def test_reference_convolution_square():
     assert _chunks16_to_int(coeffs) == a * a
 
 
-# ===========================================================================
-# GPU-backed tests (3-8).  Skipped cleanly until the NTT kernels land.
-# ===========================================================================
 try:
     import cupy as cp
     import numpy as np
-    from tabai_gpu import core as ntt_core
-    from tabai_gpu.core import GPUBigInt, _BLOCK
+    from tabai_gpu.core import GPUBigInt
     from tabai_gpu.utils import int_to_gpu, gpu_to_int
     _HAS_GPU = True
 except Exception:  # pragma: no cover - environment without cupy
     _HAS_GPU = False
 
 
-def _ntt_kernels_present() -> bool:
-    return _HAS_GPU and hasattr(GPUBigInt, "_mul_ntt")
-
-
-requires_ntt = pytest.mark.skipif(
-    not _ntt_kernels_present(),
-    reason="NTT kernels not implemented yet (added in Phase 1)",
-)
+requires_ntt = pytest.mark.skipif(not _HAS_GPU, reason="requires CuPy")
 
 
 @pytest.fixture
@@ -208,12 +196,10 @@ def test_gl_mulmod_kernel(calc):
     vals = edge + [rng.randrange(P) for _ in range(400)]
     n = len(vals)
     a0 = np.array(vals, dtype=np.uint64)
-    blocks = (n + _BLOCK - 1) // _BLOCK
     for bv in vals:
         a = cp.asarray(a0)
         b = cp.full(n, bv, dtype=cp.uint64)
-        ntt_core._ntt_pointwise_scale_kernel(
-            (blocks,), (_BLOCK,), (a, b, np.uint64(1), n))
+        calc.ntt.pointwise_scale(a, b, 1, n)
         exp = np.array([(x * bv) % P for x in vals], dtype=np.uint64)
         assert np.array_equal(cp.asnumpy(a), exp), f"mismatch at b={bv}"
 
@@ -227,14 +213,11 @@ def test_forward_inverse_roundtrip(calc, logn):
     n = 1 << logn
     rng = random.Random(100 + logn)
     data = np.array([rng.randrange(P) for _ in range(n)], dtype=np.uint64)
-    w_fwd, w_inv, inv_n = calc._get_ntt_tables(n)
     buf = cp.asarray(data)
-    calc._ntt_forward(buf, n, w_fwd)
-    calc._ntt_inverse(buf, n, w_inv)
+    calc.ntt.forward(buf, n)
+    calc.ntt.inverse(buf, n)
     ones = cp.ones(n, dtype=cp.uint64)
-    blocks = (n + _BLOCK - 1) // _BLOCK
-    ntt_core._ntt_pointwise_scale_kernel(
-        (blocks,), (_BLOCK,), (buf, ones, np.uint64(inv_n), n))
+    calc.ntt.pointwise_scale(buf, ones, pow(n, -1, P), n)
     assert np.array_equal(cp.asnumpy(buf), data)
 
 
@@ -244,9 +227,8 @@ def test_forward_inverse_roundtrip(calc, logn):
 def test_forward_matches_reference(calc, n):
     rng = random.Random(7 + n)
     data = [rng.randrange(P) for _ in range(n)]
-    w_fwd, _, _ = calc._get_ntt_tables(n)
     buf = cp.asarray(np.array(data, dtype=np.uint64))
-    calc._ntt_forward(buf, n, w_fwd)
+    calc.ntt.forward(buf, n)
     w_n = pow(PRIMITIVE_ROOT, (P - 1) // n, P)
     w = [pow(w_n, k, P) for k in range(max(1, n // 2))]
     ref = list(data)
@@ -262,12 +244,11 @@ def test_inverse_matches_reference_on_arbitrary_input(calc, n):
     rng = random.Random(871 + n)
     edge = [0, 1, P - 1, P - 2, (1 << 32) - 1, 1 << 32, 1 << 63]
     data = edge + [rng.randrange(P) for _ in range(n - len(edge))]
-    _, w_inv, _ = calc._get_ntt_tables(n)
     # Guard an offset view to catch writes outside this transform's interval.
     guard = cp.full(n + 4, 123, dtype=cp.uint64)
     buf = guard[2:n + 2]
     buf[:] = cp.asarray(np.array(data, dtype=np.uint64))
-    calc._ntt_inverse(buf, n, w_inv)
+    calc.ntt.inverse(buf, n)
     root = pow(pow(PRIMITIVE_ROOT, (P - 1) // n, P), P - 2, P)
     expected = data.copy()
     ref_ntt_dit_inv(expected, [pow(root, k, P) for k in range(n // 2)])
@@ -282,21 +263,19 @@ def test_column_pass_width_does_not_change_result(calc, monkeypatch, stages):
     # Every way of grouping the wide stages into passes is the same transform.
     n = 1 << 18
     data = np.random.default_rng(stages).integers(0, P, size=n, dtype=np.uint64)
-    w_fwd, w_inv, _ = calc._get_ntt_tables(n)
-    for transform, table in ((calc._ntt_forward, w_fwd), (calc._ntt_inverse, w_inv)):
+    for transform in (calc.ntt.forward, calc.ntt.inverse):
         expected = cp.asarray(data)
-        transform(expected, n, table)
+        transform(expected, n)
         with monkeypatch.context() as patch:
-            patch.setattr(ntt_core, "_NTT_COLUMN_STAGES", stages)
+            patch.setattr("tabai_gpu.ntt._NTT_COLUMN_STAGES", stages)
             actual = cp.asarray(data)
-            transform(actual, n, table)
+            transform(actual, n)
         assert np.array_equal(cp.asnumpy(actual), cp.asnumpy(expected))
 
 
-# ---- 6. _mul_ntt vs Python int --------------------------------------------
 def _mul_via_ntt(calc, a: int, b: int) -> int:
     ga, gb = int_to_gpu(a), int_to_gpu(b)
-    return gpu_to_int(calc._mul_ntt(ga, gb))
+    return gpu_to_int(calc.multiplier.ntt.mul(ga, gb))
 
 
 @requires_ntt
@@ -334,7 +313,7 @@ def test_mul_ntt_square_path(calc):
     a = rng.getrandbits(500000) | 1
     ga = int_to_gpu(a)
     # squaring path: same array object triggers is_square
-    assert gpu_to_int(calc._mul_ntt(ga, ga, is_square=True)) == a * a
+    assert gpu_to_int(calc.multiplier.ntt.mul(ga, ga)) == a * a
 
 
 @requires_ntt

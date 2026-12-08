@@ -20,7 +20,7 @@ _U32 = 2**32
 _U64_MAX = 2**64 - 1
 _U64 = 2**64
 
-# Schoolbook/NTT mul dispatch threshold  (core.py: _MUL_SCHOOLBOOK_MAX_WORK = 6016*6016).
+# Schoolbook/NTT mul dispatch threshold  (multiplication.py: _MUL_SCHOOLBOOK_MAX_WORK = 6016*6016).
 # Dispatch is on work = la*lb limb-pairs; isqrt(threshold) == 6016, so a square
 # 6016-limb operand pair is the last schoolbook-path size and 6017 the first NTT.
 _MUL_SCHOOLBOOK_L = 6016          # isqrt(_MUL_SCHOOLBOOK_MAX_WORK)
@@ -28,7 +28,7 @@ _MUL_SCHOOLBOOK_BITS = _MUL_SCHOOLBOOK_L * 32   # 192512 bits — last schoolboo
 _MUL_NTT_L = 6017                 # first NTT-path size (square)
 _MUL_NTT_BITS = _MUL_NTT_L * 32   # 192544 bits
 
-# Newton reciprocal threshold for divmod  (core.py: _DIV_NEWTON_THRESHOLD_LIMBS = 2560)
+# Newton reciprocal threshold for divmod  (division.py: _DIV_NEWTON_THRESHOLD_LIMBS = 2560)
 _NEWTON_LIMBS = 2560
 _NEWTON_BITS = _NEWTON_LIMBS * 32  # 81920 bits
 
