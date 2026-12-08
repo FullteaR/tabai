@@ -98,6 +98,7 @@ def test_public_arithmetic_and_context_restore(devices, monkeypatch):
     if len(set(devices)) != len(devices):
         pytest.skip("logical ranks use the internal executor")
     monkeypatch.setattr(core, "_MUL_SCHOOLBOOK_MAX_WORK", 0)
+    monkeypatch.setattr(core, "_MUL_SCHOOLBOOK_MAX_SHORT", 0)
     a, b = -((1 << 200_001) - 17), (1 << 100_003) + 3
     with multi_gpu(devices, min_bits=0) as executor:
         ga, gb = TabaiInt(a), TabaiInt(b)
@@ -146,6 +147,7 @@ def test_engines_are_stream_local():
 @pytest.mark.skipif(cp.cuda.runtime.getDeviceCount() < 2, reason="requires two physical GPUs")
 def test_second_gpu_primary_and_device_restore(monkeypatch):
     monkeypatch.setattr(core, "_MUL_SCHOOLBOOK_MAX_WORK", 0)
+    monkeypatch.setattr(core, "_MUL_SCHOOLBOOK_MAX_SHORT", 0)
     original = cp.cuda.runtime.getDevice()
     first = _get_engine()
     with cp.cuda.Device(1), multi_gpu([1, 0], min_bits=0) as executor:

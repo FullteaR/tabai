@@ -1,20 +1,26 @@
 from __future__ import annotations
 
+import math
+import threading
+
 import cupy as cp
 
 from .core import GPUBigInt
 from .utils import int_to_gpu, gpu_to_int
 
 # Scratch and scalar constants must belong to the active device and stream.
+# Threads share CuPy's default stream, so engines are also per thread: otherwise
+# two threads would overwrite each other's scratch and get wrong results.
 # Lazy creation also avoids binding the whole module to the import-time GPU.
-_engines: dict[tuple[int, int], GPUBigInt] = {}
+_local = threading.local()
 
 
 def _get_engine() -> GPUBigInt:
+    engines = _local.__dict__.setdefault("engines", {})
     key = (cp.cuda.runtime.getDevice(), cp.cuda.get_current_stream().ptr)
-    engine = _engines.get(key)
+    engine = engines.get(key)
     if engine is None:
-        engine = _engines[key] = GPUBigInt()
+        engine = engines[key] = GPUBigInt()
     return engine
 
 
@@ -63,6 +69,9 @@ class TabaiInt:
             z = _arr_is_zero(self._gpu)
             self._zero = z
         return z
+
+    def __bool__(self) -> bool:
+        return not self._is_zero()
 
     @staticmethod
     def _coerce(other: TabaiInt | int) -> TabaiInt:
@@ -127,8 +136,8 @@ class TabaiInt:
             return NotImplemented
         if self._is_zero() or other._is_zero():
             return TabaiInt(0)
-        result = _get_engine().mul(self._gpu, other._gpu)
-        return TabaiInt(result, self._sign * other._sign)
+        result, z = _get_engine().mul_trimmed(self._gpu, other._gpu)
+        return TabaiInt(result, self._sign * other._sign, _trimmed=True, _zero=z)
 
     def __floordiv__(self, other: TabaiInt | int) -> TabaiInt:
         other = self._coerce(other)
@@ -194,18 +203,38 @@ class TabaiInt:
         return other.__divmod__(self)
 
     def __pow__(self, other: TabaiInt | int) -> TabaiInt:
-        other = self._coerce(other)
-        if other is NotImplemented:
+        if isinstance(other, TabaiInt):
+            exp = other.to_cpu()
+        elif isinstance(other, int):
+            exp = int(other)
+        else:
             return NotImplemented
-        if other._sign == -1:
+        if exp < 0:
             raise ValueError("negative exponent is not supported")
-        exp = gpu_to_int(other._gpu)
         if exp == 0:
             return TabaiInt(1)
         if exp == 1:
             return TabaiInt(self._gpu, self._sign, _trimmed=True, _zero=self._zero)
         calc = _get_engine()
         base_gpu = self._gpu
+        result_sign = self._sign if exp & 1 else 1
+        # Upper bound on log2(|base|) from its top two limbs, in 2^-40 units.
+        top = gpu_to_int(base_gpu[-2:])
+        if len(base_gpu) == 1 and top <= 1:
+            return TabaiInt(result_sign * top)
+        low_limbs = max(0, len(base_gpu) - 2)
+        log2_base = ((32 * low_limbs << 40) + 1
+                     + math.ceil(math.log2(top + 1 if low_limbs else top) * (1 << 40)))
+
+        def mul(x, y, e):
+            """x * y == |base|**e, cut to the limbs that value can occupy.
+
+            A raw product keeps len(x) + len(y) limbs.  Left alone, the unused
+            top limbs double with every squaring (3**n would need n limbs).  The
+            bound is computed on the host, so this costs no GPU sync.
+            """
+            return calc.mul(x, y)[:(e * log2_base >> 40) // 32 + 1]
+
         n_bits = exp.bit_length()
 
         # Sliding-window exponent size.  k=1 collapses to plain left-to-right
@@ -228,19 +257,20 @@ class TabaiInt:
         if k == 1:
             odd_powers = [base_gpu]
         else:
-            base_sq = calc.mul(base_gpu, base_gpu)
+            base_sq = mul(base_gpu, base_gpu, 2)
             odd_powers = [base_gpu]
-            for _ in range((1 << (k - 1)) - 1):
-                odd_powers.append(calc.mul(odd_powers[-1], base_sq))
+            for e in range(3, 1 << k, 2):
+                odd_powers.append(mul(odd_powers[-1], base_sq, e))
 
         # Left-to-right scan with sliding window.  The MSB is always 1, so the
         # first iteration seeds result_gpu via odd_powers (skipping the wasteful
         # "result=1, then mul by base" of the right-to-left form).
+        # exp >> (i + 1) is the exponent result_gpu currently stands for.
         i = n_bits - 1
         result_gpu = None
         while i >= 0:
             if not (exp >> i) & 1:
-                result_gpu = calc.mul(result_gpu, result_gpu)
+                result_gpu = mul(result_gpu, result_gpu, exp >> i)
                 i -= 1
                 continue
             lo = max(0, i - k + 1)
@@ -252,12 +282,13 @@ class TabaiInt:
             if result_gpu is None:
                 result_gpu = odd_powers[(v - 1) >> 1]
             else:
+                e = exp >> (i + 1)
                 for _ in range(win_bits):
-                    result_gpu = calc.mul(result_gpu, result_gpu)
-                result_gpu = calc.mul(result_gpu, odd_powers[(v - 1) >> 1])
+                    e *= 2
+                    result_gpu = mul(result_gpu, result_gpu, e)
+                result_gpu = mul(result_gpu, odd_powers[(v - 1) >> 1], e + v)
             i = j - 1
 
-        result_sign = self._sign if exp & 1 else 1
         return TabaiInt(result_gpu, result_sign)
 
     def __rpow__(self, other: int) -> TabaiInt:

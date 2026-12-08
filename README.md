@@ -16,7 +16,7 @@ transform) and can be split across several GPUs.
 | Floor division, modulo | `//`, `%`, `divmod(a, b)` |
 | Power (non-negative exponent) | `**`, `pow(a, b)` |
 | Negation, absolute value | `-a`, `abs(a)` |
-| Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` |
+| Comparison, truth value | `==`, `!=`, `<`, `<=`, `>`, `>=`, `bool(a)` |
 
 `TabaiInt` can be mixed with Python `int` in any of these. Division follows Python semantics (floor toward
 negative infinity, remainder takes the divisor's sign).
@@ -129,7 +129,8 @@ Magnitudes are stored on the GPU as little-endian `uint32` limb arrays; the sign
 - **Add / subtract** — parallel prefix scan propagates carries and borrows.
 - **Multiply** — schoolbook kernel for small operands, otherwise an NTT over the Goldilocks prime
   `p = 2^64 − 2^32 + 1`. All arithmetic is modular, so there is no floating-point rounding.
-- **Divide / modulo** — Newton–Raphson reciprocal, then a ±1 quotient correction.
+- **Divide / modulo** — Newton–Raphson reciprocal, then at most one +1 quotient correction. Small dividends are
+  divided on the CPU.
 - **Power** — sliding-window exponentiation driven from the CPU, with GPU multiplies and squarings.
 
 Not implemented on the public class: `/`, bitwise and shift operators, three-argument

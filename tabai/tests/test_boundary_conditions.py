@@ -28,9 +28,9 @@ _MUL_SCHOOLBOOK_BITS = _MUL_SCHOOLBOOK_L * 32   # 192512 bits — last schoolboo
 _MUL_NTT_L = 6017                 # first NTT-path size (square)
 _MUL_NTT_BITS = _MUL_NTT_L * 32   # 192544 bits
 
-# Newton reciprocal threshold for divmod  (core.py: _DIV_NEWTON_THRESHOLD_LIMBS = 5120)
-_NEWTON_LIMBS = 5120
-_NEWTON_BITS = _NEWTON_LIMBS * 32  # 163840 bits
+# Newton reciprocal threshold for divmod  (core.py: _DIV_NEWTON_THRESHOLD_LIMBS = 2560)
+_NEWTON_LIMBS = 2560
+_NEWTON_BITS = _NEWTON_LIMBS * 32  # 81920 bits
 
 # Pow sliding-window k thresholds (based on exponent bit_length)
 #   k=1 for bit_length <= 8,  k=2 for <= 24,  k=3 for <= 70, ...

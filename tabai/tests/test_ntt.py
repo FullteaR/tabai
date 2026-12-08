@@ -240,7 +240,7 @@ def test_forward_inverse_roundtrip(calc, logn):
 
 # ---- 5. GPU forward vs Python oracle --------------------------------------
 @requires_ntt
-@pytest.mark.parametrize("n", [8, 64, 256, 512, 1024, 2048, 4096, 16384])
+@pytest.mark.parametrize("n", [8, 64, 256, 512, 1024, 2048, 4096, 16384, 1 << 16, 1 << 17])
 def test_forward_matches_reference(calc, n):
     rng = random.Random(7 + n)
     data = [rng.randrange(P) for _ in range(n)]
@@ -255,7 +255,7 @@ def test_forward_matches_reference(calc, n):
 
 
 @requires_ntt
-@pytest.mark.parametrize("n", [256, 512, 1024, 2048, 8192])
+@pytest.mark.parametrize("n", [256, 512, 1024, 2048, 8192, 1 << 16, 1 << 17])
 def test_inverse_matches_reference_on_arbitrary_input(calc, n):
     # Check the inverse independently: matching forward/inverse indexing bugs
     # can cancel in a round-trip. Include canonical modular boundary values.
@@ -274,6 +274,23 @@ def test_inverse_matches_reference_on_arbitrary_input(calc, n):
     assert cp.asnumpy(buf).tolist() == expected
     assert cp.asnumpy(guard[:2]).tolist() == [123, 123]
     assert cp.asnumpy(guard[-2:]).tolist() == [123, 123]
+
+
+@requires_ntt
+@pytest.mark.parametrize("stages", range(1, 8))
+def test_column_pass_width_does_not_change_result(calc, monkeypatch, stages):
+    # Every way of grouping the wide stages into passes is the same transform.
+    n = 1 << 18
+    data = np.random.default_rng(stages).integers(0, P, size=n, dtype=np.uint64)
+    w_fwd, w_inv, _ = calc._get_ntt_tables(n)
+    for transform, table in ((calc._ntt_forward, w_fwd), (calc._ntt_inverse, w_inv)):
+        expected = cp.asarray(data)
+        transform(expected, n, table)
+        with monkeypatch.context() as patch:
+            patch.setattr(ntt_core, "_NTT_COLUMN_STAGES", stages)
+            actual = cp.asarray(data)
+            transform(actual, n, table)
+        assert np.array_equal(cp.asnumpy(actual), cp.asnumpy(expected))
 
 
 # ---- 6. _mul_ntt vs Python int --------------------------------------------
