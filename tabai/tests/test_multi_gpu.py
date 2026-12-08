@@ -6,9 +6,11 @@ import numpy as np
 import pytest
 
 from tabai_gpu import TabaiInt, multi_gpu
-from tabai_gpu import core
-from tabai_gpu.multi_gpu import _DistributedMultiplier, _layout
+from tabai_gpu import multiplication
+from tabai_gpu.core import GPUBigInt
+from tabai_gpu.multi_gpu import _ShardedConvolver, _layout
 from tabai_gpu.tabai_int import _get_engine
+from tabai_gpu.transfer import DeviceCopier
 from tabai_gpu.utils import int_to_gpu, gpu_to_int
 from .test_ntt import P, ref_ntt_dif
 
@@ -30,7 +32,7 @@ def devices(request):
 @pytest.fixture(params=["auto", "host"])
 def executor(devices, request):
     with cp.cuda.Device(0):
-        calc = _DistributedMultiplier(devices, min_bits=0, transfer=request.param)
+        calc = _ShardedConvolver(devices, min_bits=0, transfer=request.param)
         try:
             yield calc
         finally:
@@ -61,7 +63,7 @@ def test_distributed_forward_and_inverse(executor):
 
 
 def test_products_carries_boundaries_and_buffer_reuse(executor):
-    engine = core.GPUBigInt()
+    engine = GPUBigInt()
     rng = random.Random(84)
     results = []
     pairs = [(0, 0), (0, 17), (1, 1), (0xFFFFFFFF, 0xFFFFFFFF)]
@@ -73,7 +75,7 @@ def test_products_carries_boundaries_and_buffer_reuse(executor):
     pairs.extend([(17, (1 << 200_003) - 1), ((1 << 200_003) - 1, 17)])
     for a, b in pairs:
         ga, gb = int_to_gpu(a), int_to_gpu(b)
-        product = executor.mul(engine, ga, gb)
+        product = engine.multiplier.mul_sharded(executor, ga, gb)
         assert gpu_to_int(product) == a * b
         results.append((product, a * b))
         assert gpu_to_int(ga) == a and gpu_to_int(gb) == b
@@ -83,13 +85,13 @@ def test_products_carries_boundaries_and_buffer_reuse(executor):
 
 
 def test_square_and_noncontiguous_inputs(executor):
-    engine = core.GPUBigInt()
+    engine = GPUBigInt()
     value = (1 << 200_017) - 1
     ga = int_to_gpu(value)
-    assert gpu_to_int(executor.mul(engine, ga, ga)) == value * value
+    assert gpu_to_int(engine.multiplier.mul_sharded(executor, ga, ga)) == value * value
     padded = cp.zeros(2 * len(ga), dtype=cp.uint32)
     padded[::2] = ga
-    assert gpu_to_int(executor.mul(engine, padded[::2], ga)) == value * value
+    assert gpu_to_int(engine.multiplier.mul_sharded(executor, padded[::2], ga)) == value * value
 
 
 def test_public_arithmetic_and_context_restore(devices, monkeypatch):
@@ -97,8 +99,8 @@ def test_public_arithmetic_and_context_restore(devices, monkeypatch):
     # with one card or two distinct physical cards.
     if len(set(devices)) != len(devices):
         pytest.skip("logical ranks use the internal executor")
-    monkeypatch.setattr(core, "_MUL_SCHOOLBOOK_MAX_WORK", 0)
-    monkeypatch.setattr(core, "_MUL_SCHOOLBOOK_MAX_SHORT", 0)
+    monkeypatch.setattr(multiplication, "_MUL_SCHOOLBOOK_MAX_WORK", 0)
+    monkeypatch.setattr(multiplication, "_MUL_SCHOOLBOOK_MAX_SHORT", 0)
     a, b = -((1 << 200_001) - 17), (1 << 100_003) + 3
     with multi_gpu(devices, min_bits=0) as executor:
         ga, gb = TabaiInt(a), TabaiInt(b)
@@ -112,8 +114,8 @@ def test_public_arithmetic_and_context_restore(devices, monkeypatch):
         with pytest.raises(RuntimeError, match="intentional"):
             with multi_gpu(devices, min_bits=0):
                 raise RuntimeError("intentional")
-        assert core._distributed_multiplier.get() is executor
-    assert core._distributed_multiplier.get() is None
+        assert multiplication._sharded_convolver.get() is executor
+    assert multiplication._sharded_convolver.get() is None
     assert (ga * gb).to_cpu() == a * b
 
 
@@ -129,10 +131,10 @@ def test_threshold_keeps_small_operations_local():
 
 def test_nondefault_stream(executor):
     with cp.cuda.Stream(non_blocking=True):
-        engine = core.GPUBigInt()
+        engine = GPUBigInt()
         a, b = (1 << 20_003) - 1, (1 << 19_999) + 7
         ga, gb = int_to_gpu(a), int_to_gpu(b)
-        assert gpu_to_int(executor.mul(engine, ga, gb)) == a * b
+        assert gpu_to_int(engine.multiplier.mul_sharded(executor, ga, gb)) == a * b
 
 
 def test_engines_are_stream_local():
@@ -146,13 +148,13 @@ def test_engines_are_stream_local():
 
 @pytest.mark.skipif(cp.cuda.runtime.getDeviceCount() < 2, reason="requires two physical GPUs")
 def test_second_gpu_primary_and_device_restore(monkeypatch):
-    monkeypatch.setattr(core, "_MUL_SCHOOLBOOK_MAX_WORK", 0)
-    monkeypatch.setattr(core, "_MUL_SCHOOLBOOK_MAX_SHORT", 0)
+    monkeypatch.setattr(multiplication, "_MUL_SCHOOLBOOK_MAX_WORK", 0)
+    monkeypatch.setattr(multiplication, "_MUL_SCHOOLBOOK_MAX_SHORT", 0)
     original = cp.cuda.runtime.getDevice()
     first = _get_engine()
     with cp.cuda.Device(1), multi_gpu([1, 0], min_bits=0) as executor:
         second = _get_engine()
-        assert second is not first and second._one.device.id == 1
+        assert second is not first and second.one.device.id == 1
         a = TabaiInt(-((1 << 4097) - 1))
         b = TabaiInt((1 << 2051) + 7)
         assert (a * b).to_cpu() == a.to_cpu() * b.to_cpu()
@@ -171,7 +173,7 @@ def test_invalid_configuration(kwargs):
     with pytest.raises(ValueError):
         with multi_gpu(**kwargs):
             pytest.fail("invalid configuration accepted")
-    assert core._distributed_multiplier.get() is None
+    assert multiplication._sharded_convolver.get() is None
 
 
 def test_layout_limits_without_large_allocations():
@@ -188,8 +190,8 @@ def test_large_carry_chain_across_rank_boundary(executor):
     bits = 8_000_003
     value = (1 << bits) - 1
     a = int_to_gpu(value)
-    engine = core.GPUBigInt()
-    actual = executor.mul(engine, a, a)
+    engine = GPUBigInt()
+    actual = engine.multiplier.mul_sharded(executor, a, a)
     expected = (1 << (2 * bits)) - (1 << (bits + 1)) + 1
     assert gpu_to_int(actual) == expected
     assert gpu_to_int(a) == value
@@ -205,7 +207,7 @@ def test_pinned_upload_reuse_across_streams_and_growth(destination):
     # Consecutive copies share a staging slot but have different destination
     # streams. Reuse/growth must wait for the previous upload, even when no
     # caller has synchronized that stream yet.
-    calc = _DistributedMultiplier((0, destination), transfer="host")
+    copier = DeviceCopier(transfer="host")
     streams = []
     outputs = []
     try:
@@ -217,17 +219,18 @@ def test_pinned_upload_reuse_across_streams_and_growth(destination):
                 cp.cuda.get_current_stream().synchronize()
             with cp.cuda.Device(destination):
                 target = cp.empty(count, dtype=cp.uint64)
-                calc._copy(target, source, streams[i % 2])
+                copier.copy(target, source, streams[i % 2])
             outputs.append((target, i + 7))
         with cp.cuda.Device(destination):
             for stream in streams:
                 stream.synchronize()
             for target, expected in outputs:
                 assert bool(cp.all(target == expected))
-        assert len(calc._host_buffers) == 1
-        assert calc.host_copies == len(outputs)
+        assert len(copier._host_buffers) == 1
+        assert copier.host_copies == len(outputs)
     finally:
         with cp.cuda.Device(destination):
             for stream in streams:
                 stream.synchronize()
-        calc.close()
+        copier.synchronize()
+        copier.close()

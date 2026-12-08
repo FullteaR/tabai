@@ -1,21 +1,16 @@
-"""Sharded Goldilocks NTT for one large multiplication across CUDA devices."""
 from contextlib import contextmanager
 from operator import index
 
 import cupy as cp
 import numpy as np
 
-from .core import (
-    GPUBigInt, _BLOCK, _GL_P, _GL_PRIMITIVE_ROOT, _GL_PREAMBLE,
-    _columns16_to_limbs_kernel, _distributed_multiplier, _ntt_pointwise_scale_kernel,
-)
+from .goldilocks import P, PREAMBLE, root_of_unity
+from .multiplication import _sharded_convolver
+from .ntt import NTT
+from .runtime import launch
+from .transfer import DeviceCopier
 
-# Pipeline host staging above one chunk; buffers stay pinned until upload.
-_HOST_CHUNK_BYTES = 2 * 1024 * 1024
-
-# Each rank owns a contiguous n/ranks-element interval. Cross-rank butterflies
-# use a snapshot of the partner interval; no kernel reads a remote pointer.
-_twiddles_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
+_twiddles_kernel = cp.RawKernel(PREAMBLE + r'''
 extern "C" __global__
 void shard_twiddles(unsigned long long* w, unsigned long long base,
                     unsigned long long offset, int n)
@@ -33,7 +28,9 @@ void shard_twiddles(unsigned long long* w, unsigned long long base,
 }
 ''', 'shard_twiddles')
 
-_cross_stage_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
+# Partner coefficients are not read through a peer pointer: that would need P2P, and
+# the partner overwrites them in the same stage.
+_cross_stage_kernel = cp.RawKernel(PREAMBLE + r'''
 extern "C" __global__
 void shard_stage(unsigned long long* a, const unsigned long long* partner,
                  const unsigned long long* w, int n, int upper, int inverse)
@@ -51,11 +48,9 @@ void shard_stage(unsigned long long* a, const unsigned long long* partner,
 }
 ''', 'shard_stage')
 
-
-# With two ranks, finish the last inverse butterfly directly into the primary
-# column buffer. Only rank 1 -> rank 0 is transferred; there is no return trip
-# to rank 1 followed by a second gather of those same coefficients.
-_gather_inverse_kernel = cp.RawKernel(_GL_PREAMBLE + r'''
+# The last inverse stage of two ranks is not a cross stage: rank 1 would receive
+# coefficients only to send them back for the gather.
+_gather_inverse_kernel = cp.RawKernel(PREAMBLE + r'''
 extern "C" __global__
 void gather_inverse(const unsigned long long* lower,
                     const unsigned long long* upper,
@@ -72,7 +67,6 @@ void gather_inverse(const unsigned long long* lower,
 
 
 def _layout(la, lb, ranks):
-    """Lengths only: validate before allocating large GPU buffers."""
     if la < 1 or lb < 1 or ranks < 1 or ranks & (ranks - 1):
         raise ValueError("nonempty operands and a power-of-two rank count required")
     n_a, n_b = 2 * la, 2 * lb
@@ -82,7 +76,6 @@ def _layout(la, lb, ranks):
     n = max(ranks, 1 << (n_conv - 1).bit_length())
     if n > 1 << 32:
         raise ValueError("NTT length exceeds the Goldilocks limit of 2**32")
-    # The carry and local NTT kernels take signed int lengths.
     if n_conv + 1 >= 1 << 31 or n // ranks >= 1 << 31:
         raise ValueError("operand size exceeds the current CUDA kernel index range")
     return n_a, n_b, n_conv, n, n // ranks
@@ -93,10 +86,14 @@ class _Rank:
         self.device_id = device_id
         with cp.cuda.Device(device_id):
             self.stream = cp.cuda.Stream(non_blocking=True)
-            with self.stream:
-                self.engine = GPUBigInt(max_bits=0)
+        self.ntt = NTT()
         self.capacity = 0
         self.tables = {}
+
+    @contextmanager
+    def active(self):
+        with cp.cuda.Device(self.device_id), self.stream:
+            yield
 
     def ensure(self, size):
         if size > self.capacity:
@@ -108,42 +105,37 @@ class _Rank:
     def twiddles(self, size, half, offset, inverse):
         key = (size, half, offset, inverse)
         if key not in self.tables:
-            root = pow(_GL_PRIMITIVE_ROOT, (_GL_P - 1) // (2 * half), _GL_P)
-            if inverse:
-                root = pow(root, _GL_P - 2, _GL_P)
             table = cp.empty(size, dtype=cp.uint64)
-            _twiddles_kernel(
-                ((size + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-                (table, np.uint64(root), np.uint64(offset), size))
+            launch(_twiddles_kernel, size,
+                   table, np.uint64(root_of_unity(2 * half, inverse)), np.uint64(offset), size)
             self.tables[key] = table
         return self.tables[key]
 
 
-class _DistributedMultiplier:
-    """Private executor; repeated devices are permitted only for rank tests.
-
-    The public context validates distinct physical devices. Tests run the real
-    CUDA algorithm with 2/4 logical ranks on one card, which does not validate
-    peer transfers or simultaneous execution on multiple physical cards.
-    """
+class _ShardedConvolver:
+    # Repeated devices are not rejected here: the rank tests run several ranks on one
+    # card.  multi_gpu() rejects them.
     def __init__(self, devices, min_bits=64_000_000, transfer="auto"):
         self.devices = tuple(devices)
         self.min_bits = min_bits
-        self.transfer = transfer
         self.ranks = [_Rank(d) for d in devices]
+        self.copier = DeviceCopier(transfer)
         self.multiplications = 0
-        self.peer_copies = 0
-        self.host_copies = 0
-        self.local_copies = 0
-        self._peer_access = {}
-        self._host_buffers = {}
-        self._host_uploads = {}
-        self._download_streams = {}
+
+    @property
+    def peer_copies(self):
+        return self.copier.peer_copies
+
+    @property
+    def host_copies(self):
+        return self.copier.host_copies
+
+    @property
+    def local_copies(self):
+        return self.copier.local_copies
 
     def synchronize(self):
-        for device_id, stream in self._download_streams.items():
-            with cp.cuda.Device(device_id):
-                stream.synchronize()
+        self.copier.synchronize()
         for rank in self.ranks:
             with cp.cuda.Device(rank.device_id):
                 rank.stream.synchronize()
@@ -151,158 +143,72 @@ class _DistributedMultiplier:
     def close(self):
         self.synchronize()
         self.ranks.clear()
-        self._host_buffers.clear()
-        self._host_uploads.clear()
-        self._download_streams.clear()
+        self.copier.close()
 
-    def _copy(self, dst, src, stream):
-        """Sources must be complete; destination work is ordered on stream.
+    def convolve(self, a, b, columns):
+        primary = self.devices[0]
+        if (cp.cuda.runtime.getDevice() != primary or columns.device_id != primary
+                or a.device.id != primary or b.device.id != primary):
+            raise ValueError("operands, engine and current device must use devices[0]")
+        _, _, n_conv, n, size = _layout(len(a), len(b), len(self.ranks))
+        is_square = a is b
+        a_ch = cp.ascontiguousarray(a).view(cp.uint16)
+        b_ch = a_ch if is_square else cp.ascontiguousarray(b).view(cp.uint16)
+        caller_stream = cp.cuda.get_current_stream()
+        caller_stream.synchronize()
+        try:
+            for rank in self.ranks:
+                with rank.active():
+                    rank.ensure(size)
+            self._load_and_transform(a_ch, "a", n, size)
+            if not is_square:
+                self._load_and_transform(b_ch, "b", n, size)
+            inv_n = pow(n, -1, P)
+            for rank in self.ranks:
+                with rank.active():
+                    rank.ntt.pointwise_scale(
+                        rank.a, rank.a if is_square else rank.b, inv_n, size)
+            invert = self._invert_two if len(self.ranks) == 2 else self._invert_any
+            result = invert(columns, n_conv, n, size, caller_stream)
+            self.multiplications += 1
+            return result
+        except BaseException:
+            # Not left to garbage collection: pending work still uses these buffers.
+            self.synchronize()
+            caller_stream.synchronize()
+            raise
 
-        Host staging is explicit when P2P is unavailable. Keep the staging
-        array alive until the upload finishes. No topology errors are hidden.
-        """
-        if dst.nbytes != src.nbytes or dst.dtype != src.dtype:
-            raise ValueError("transfer shape/dtype mismatch")
-        if not dst.nbytes:
-            return
-        src_id, dst_id = src.device.id, dst.device.id
-        with cp.cuda.Device(dst_id):
-            if self.transfer != "host":
-                if src_id == dst_id:
-                    dst.data.copy_from_device_async(src.data, src.nbytes, stream)
-                    self.local_copies += 1
-                    return
-                pair = (dst_id, src_id)
-                if pair not in self._peer_access:
-                    self._peer_access[pair] = cp.cuda.runtime.deviceCanAccessPeer(*pair)
-                if self._peer_access[pair]:
-                    dst.data.copy_from_device_async(src.data, src.nbytes, stream)
-                    self.peer_copies += 1
-                    return
-        # Reuse pinned storage only after its previous upload completes. Wait
-        # for that upload's event, not all later work on the destination stream:
-        # rank NTT kernels can overlap preparation of the next operand.
-        key = (src_id, dst_id, src.dtype.str)
-        previous = self._host_uploads.get(key)
-        if previous is not None:
-            with cp.cuda.Device(dst_id):
-                previous.synchronize()
-        host = self._host_buffers.get(key)
-        if host is None or host.nbytes < src.nbytes:
-            memory = cp.cuda.alloc_pinned_memory(src.nbytes)
-            host = np.frombuffer(memory, dtype=src.dtype, count=src.size)
-            self._host_buffers[key] = host
-        host = host[:src.size].reshape(src.shape)
-        if (src.nbytes > _HOST_CHUNK_BYTES and src.flags.c_contiguous
-                and dst.flags.c_contiguous):
-            # All sources are already complete at the callers' barriers. A
-            # dedicated source stream downloads chunks ahead of the uploads,
-            # allowing D2H and H2D on different cards to run concurrently.
-            with cp.cuda.Device(src_id):
-                download = self._download_streams.get(src_id)
-                if download is None:
-                    download = self._download_streams[src_id] = cp.cuda.Stream(non_blocking=True)
-                source = src.reshape(-1)
-                flat_host = host.reshape(-1)
-                step = _HOST_CHUNK_BYTES // src.dtype.itemsize
-                pending = []
-                for start in range(0, src.size, step):
-                    stop = min(start + step, src.size)
-                    source[start:stop].get(out=flat_host[start:stop], stream=download, blocking=False)
-                    ready = cp.cuda.Event(disable_timing=True)
-                    ready.record(download)
-                    pending.append((start, stop, ready))
-            with cp.cuda.Device(dst_id):
-                target = dst.reshape(-1)
-            for start, stop, ready in pending:
-                with cp.cuda.Device(src_id):
-                    ready.synchronize()  # this chunk is now readable by the CPU/GPU
-                with cp.cuda.Device(dst_id):
-                    target[start:stop].set(flat_host[start:stop], stream=stream)
+    def _load_and_transform(self, source, name, n, size):
+        if len(self.ranks) == 2 and len(source) <= size:
+            self._load_and_transform_lower_half(source, name, size)
         else:
-            with cp.cuda.Device(src_id):
-                src.get(out=host, blocking=True)
-            with cp.cuda.Device(dst_id):
-                dst.set(host, stream=stream)
-        with cp.cuda.Device(dst_id):
-            uploaded = cp.cuda.Event(disable_timing=True)
-            uploaded.record(stream)
-            self._host_uploads[key] = uploaded
-        self.host_copies += 1
+            self._scatter(source, name, size)
+            self._forward(name, n, size)
+
+    # Not a scatter and a cross stage: the upper half of the input is zero, so the
+    # exchange would move uint64 padding instead of the uint16 operand.
+    def _load_and_transform_lower_half(self, source, name, size):
+        for i, rank in enumerate(self.ranks):
+            with rank.active():
+                target = getattr(rank, name)[:size]
+                self._load(rank, target, source)
+                if i:
+                    w = rank.twiddles(size, size, 0, inverse=False)
+                    rank.ntt.pointwise_scale(target, w, 1, size)
+                rank.ntt.forward(target, size)
 
     def _scatter(self, source, name, size):
         for i, rank in enumerate(self.ranks):
-            start = i * size
-            count = max(0, min(size, len(source) - start))
-            with cp.cuda.Device(rank.device_id), rank.stream:
-                target = getattr(rank, name)[:size]
-                if count:
-                    # Transfer uint16 input without replicating the full operand.
-                    staging = rank.exchange.view(cp.uint16)[:count]
-                    self._copy(staging, source[start:start + count], rank.stream)
-                    target[:count] = staging
-                target[count:] = 0
+            with rank.active():
+                self._load(rank, getattr(rank, name)[:size], source[i * size:(i + 1) * size])
 
-    def _prepare_forward(self, source, name, n, size):
-        if len(self.ranks) != 2 or len(source) > size:
-            self._scatter(source, name, size)
-            self._forward(name, n, size)
-            return
-        # The upper input half is entirely zero. The first DIF stage is just
-        # lower=u, upper=u*w, so send uint16 input to both cards instead of
-        # exchanging uint64 intervals (including one all-zero interval).
-        for i, rank in enumerate(self.ranks):
-            with cp.cuda.Device(rank.device_id), rank.stream:
-                target = getattr(rank, name)[:size]
-                staging = rank.exchange.view(cp.uint16)[:len(source)]
-                self._copy(staging, source, rank.stream)
-                target[:len(source)] = staging
-                target[len(source):] = 0
-                if i:
-                    w = rank.twiddles(size, size, 0, inverse=False)
-                    _ntt_pointwise_scale_kernel(
-                        ((size + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-                        (target, w, np.uint64(1), size))
-                w, _, _ = rank.engine._get_ntt_tables(size)
-                rank.engine._ntt_forward(target, size, w)
-
-    def _inverse_two(self, engine, n_conv, size, caller_stream):
-        for rank in self.ranks:
-            with cp.cuda.Device(rank.device_id), rank.stream:
-                _, w, _ = rank.engine._get_ntt_tables(size)
-                rank.engine._ntt_inverse(rank.a, size, w)
-        self.synchronize()
-        lower, upper = self.ranks
-        with cp.cuda.Device(lower.device_id), lower.stream:
-            self._copy(lower.exchange[:size], upper.a[:size], lower.stream)
-            w = lower.twiddles(size, size, 0, inverse=True)
-        lower.stream.synchronize()
-        columns = engine._scratch("_columns_buf", n_conv)
-        _gather_inverse_kernel(
-            ((size + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-            (lower.a, lower.exchange, w, columns, size, n_conv))
-        caller_stream.synchronize()  # release rank buffers before scope exit/reuse
-        return columns
-
-    def _cross_stage(self, name, size, half, inverse):
-        distance = half // size
-        self.synchronize()
-        # Finish ALL partner snapshots before overwriting ANY source interval.
-        for i, rank in enumerate(self.ranks):
-            partner = self.ranks[i ^ distance]
-            with cp.cuda.Device(rank.device_id), rank.stream:
-                self._copy(rank.exchange[:size], getattr(partner, name)[:size], rank.stream)
-        self.synchronize()
-        for i, rank in enumerate(self.ranks):
-            upper = bool(i & distance)
-            offset = ((i & ~distance) * size) % half
-            with cp.cuda.Device(rank.device_id), rank.stream:
-                # Forward lower ranks do not read w; the exchange array is a
-                # valid dummy pointer. Inverse ranks both need inverse twiddles.
-                w = rank.twiddles(size, half, offset, inverse) if upper or inverse else rank.exchange
-                _cross_stage_kernel(
-                    ((size + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-                    (getattr(rank, name), rank.exchange, w, size, int(upper), int(inverse)))
+    def _load(self, rank, target, chunks):
+        count = len(chunks)
+        if count:
+            staging = rank.exchange.view(cp.uint16)[:count]
+            self.copier.copy(staging, chunks, rank.stream)
+            target[:count] = staging
+        target[count:] = 0
 
     def _forward(self, name, n, size):
         half = n // 2
@@ -310,67 +216,63 @@ class _DistributedMultiplier:
             self._cross_stage(name, size, half, inverse=False)
             half //= 2
         for rank in self.ranks:
-            with cp.cuda.Device(rank.device_id), rank.stream:
-                w, _, _ = rank.engine._get_ntt_tables(size)
-                rank.engine._ntt_forward(getattr(rank, name), size, w)
+            with rank.active():
+                rank.ntt.forward(getattr(rank, name), size)
 
     def _inverse(self, name, n, size):
-        for rank in self.ranks:
-            with cp.cuda.Device(rank.device_id), rank.stream:
-                _, w, _ = rank.engine._get_ntt_tables(size)
-                rank.engine._ntt_inverse(getattr(rank, name), size, w)
+        self._inverse_local(name, size)
         half = size
         while half < n:
             self._cross_stage(name, size, half, inverse=True)
             half *= 2
 
-    def mul(self, engine, a, b):
-        primary = self.devices[0]
-        if (cp.cuda.runtime.getDevice() != primary or engine.device_id != primary
-                or a.device.id != primary or b.device.id != primary):
-            raise ValueError("operands, engine and current device must use devices[0]")
-        _, _, n_conv, n, size = _layout(len(a), len(b), len(self.ranks))
-        square = a is b
-        a_ch = cp.ascontiguousarray(a).view(cp.uint16)
-        b_ch = a_ch if square else cp.ascontiguousarray(b).view(cp.uint16)
-        caller_stream = cp.cuda.get_current_stream()
-        caller_stream.synchronize()  # inputs and prior uses of the column buffer
-        try:
-            for rank in self.ranks:
-                with cp.cuda.Device(rank.device_id), rank.stream:
-                    rank.ensure(size)
-            self._prepare_forward(a_ch, "a", n, size)
-            if not square:
-                self._prepare_forward(b_ch, "b", n, size)
-            inv_n = np.uint64(pow(n, _GL_P - 2, _GL_P))
-            for rank in self.ranks:
-                with cp.cuda.Device(rank.device_id), rank.stream:
-                    _ntt_pointwise_scale_kernel(
-                        ((size + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
-                        (rank.a, rank.a if square else rank.b, inv_n, size))
-            if len(self.ranks) == 2:
-                columns = self._inverse_two(engine, n_conv, size, caller_stream)
-            else:
-                self._inverse("a", n, size)
-                self.synchronize()
+    def _inverse_local(self, name, size):
+        for rank in self.ranks:
+            with rank.active():
+                rank.ntt.inverse(getattr(rank, name), size)
 
-                # Gather only the linear convolution, discarding zero padding.
-                columns = engine._scratch("_columns_buf", n_conv)
-                for i, rank in enumerate(self.ranks):
-                    start = i * size
-                    count = max(0, min(size, n_conv - start))
-                    if count:
-                        self._copy(columns[start:start + count], rank.a[:count], caller_stream)
-                caller_stream.synchronize()
-            result = engine._finish_product(
-                _columns16_to_limbs_kernel, columns, n_conv, len(a) + len(b))
-            self.multiplications += 1
-            return result
-        except BaseException:
-            # Drain pending work before an exception unwinds owners of buffers.
-            self.synchronize()
-            caller_stream.synchronize()
-            raise
+    def _cross_stage(self, name, size, half, inverse):
+        distance = half // size
+        self.synchronize()
+        # Not one loop: a rank would overwrite coefficients its partner still has to copy.
+        for i, rank in enumerate(self.ranks):
+            partner = self.ranks[i ^ distance]
+            with rank.active():
+                self.copier.copy(rank.exchange[:size], getattr(partner, name)[:size], rank.stream)
+        self.synchronize()
+        for i, rank in enumerate(self.ranks):
+            upper = bool(i & distance)
+            offset = ((i & ~distance) * size) % half
+            with rank.active():
+                # Not None for the ranks that ignore w: the kernel needs a valid pointer.
+                w = rank.twiddles(size, half, offset, inverse) if upper or inverse else rank.exchange
+                launch(_cross_stage_kernel, size,
+                       getattr(rank, name), rank.exchange, w, size, int(upper), int(inverse))
+
+    def _invert_two(self, columns, n_conv, n, size, caller_stream):
+        self._inverse_local("a", size)
+        self.synchronize()
+        lower, upper = self.ranks
+        with lower.active():
+            self.copier.copy(lower.exchange[:size], upper.a[:size], lower.stream)
+            w = lower.twiddles(size, size, 0, inverse=True)
+        lower.stream.synchronize()
+        result = columns.get(n_conv)
+        launch(_gather_inverse_kernel, size,
+               lower.a, lower.exchange, w, result, size, n_conv)
+        # Not left pending: the next product overwrites the rank buffers.
+        caller_stream.synchronize()
+        return result
+
+    def _invert_any(self, columns, n_conv, n, size, caller_stream):
+        self._inverse("a", n, size)
+        self.synchronize()
+        result = columns.get(n_conv)
+        for i, rank in enumerate(self.ranks):
+            target = result[i * size:(i + 1) * size]
+            self.copier.copy(target, rank.a[:len(target)], caller_stream)
+        caller_stream.synchronize()
+        return result
 
 
 @contextmanager
@@ -398,10 +300,10 @@ def multi_gpu(devices=(0, 1), *, min_bits=64_000_000, transfer="auto"):
         raise ValueError("enter cp.cuda.Device(devices[0]) before multi_gpu")
     if min_bits < 0 or transfer not in ("auto", "host"):
         raise ValueError("min_bits must be nonnegative; transfer must be 'auto' or 'host'")
-    executor = _DistributedMultiplier(devices, min_bits, transfer)
-    token = _distributed_multiplier.set(executor)
+    executor = _ShardedConvolver(devices, min_bits, transfer)
+    token = _sharded_convolver.set(executor)
     try:
         yield executor
     finally:
-        _distributed_multiplier.reset(token)
+        _sharded_convolver.reset(token)
         executor.close()

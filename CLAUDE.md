@@ -55,18 +55,32 @@ tests are in `tests/test_benchmarks.py` and can run without CUDA.
 
 ## Architecture
 
-### Layer 1 — GPU kernels (`tabai/src/tabai_gpu/core.py`)
+### Layer 1 — GPU engine (`tabai/src/tabai_gpu/core.py` and the modules it assembles)
 
-`GPUBigInt` holds all CUDA logic. Big integers are represented as little-endian arrays of `uint32` limbs on the GPU. Key design choices:
+`GPUBigInt` only wires the parts together and delegates. Each part has one role, owns its own buffers, and sits next to the CUDA kernels it launches:
+
+| Module | Classes | Role |
+| --- | --- | --- |
+| `addition.py` | `Adder` | add / sub |
+| `carry.py` | `CarryResolver` | prefix scan, applying carries, end of the result |
+| `columns.py` | `ColumnReducer` | column sums -> limbs |
+| `multiplication.py` | `Multiplier`, `SchoolbookMultiplier`, `NTTMultiplier` | dispatch and the two algorithms |
+| `ntt.py`, `goldilocks.py` | `NTT` | transforms, twiddle tables; field arithmetic |
+| `division.py` | `Divider`, `NewtonReciprocal` | divmod |
+| `power.py` | `Exponentiator` | sliding-window pow |
+| `limbs.py` | `Trimmer`, `Comparator` | leading zeros, comparison |
+| `runtime.py` | `Scratch` | kernel launch helper, growing buffers |
+
+Big integers are represented as little-endian arrays of `uint32` limbs on the GPU. Key design choices:
 
 - **Add/Sub**: parallel prefix scan (`compute_states` → `block_scan` → `propagate` → `apply_carries`). The scan propagates carry/borrow across limbs without sequential chaining.
-- **Mul**: operands with little work (`la*lb ≤ _MUL_SCHOOLBOOK_MAX_WORK`) or one short side (`min(la, lb) ≤ _MUL_SCHOOLBOOK_MAX_SHORT`) use an all-GPU schoolbook kernel (`schoolbook_mul` — 32-bit limbs, 96-bit column sums). Larger operands use an **NTT** (number-theoretic transform) over the Goldilocks prime `p = 2^64 − 2^32 + 1`: `uint16` chunks, DIF forward / DIT inverse butterflies (no bit-reversal pass). Both NTT kernels work on 1024 coefficients in shared memory: `ntt_tile` runs the 10 local stages, `ntt_columns` up to `_NTT_COLUMN_STAGES` wider stages per pass. Twiddles come from small two-level tables of O(√n) entries per size, not an n/2-entry table. All arithmetic is mod `p` (128→64 bit reduction via `2^64 ≡ 2^32−1`, `2^96 ≡ −1`), so the convolution is **exact within the transform-length bound below** — no float rounding. Squaring (`a_gpu is b_gpu`) runs a single forward transform. Every path ends in `_finish_product`: one `*_to_limbs` kernel rewrites the column sums as the sum of two limb arrays, then the add path's prefix scan resolves the carries. Zero GPU→CPU syncs.
-- **Div/Mod**: dividends up to `_DIV_NEWTON_THRESHOLD_LIMBS` limbs are divided on the host with Python `int`. Above that, `_reciprocal` approximates `2^p / b` from below (error < 4 units, proof in its docstring): a host-computed seed of at most `_DIV_SEED_BITS` bits, then Newton steps that double the precision using truncated operands and no syncs. `divmod` uses one spare limb of precision, so the quotient estimate is exact or 1 too low.
+- **Mul**: operands with little work (`la*lb ≤ _MUL_SCHOOLBOOK_MAX_WORK`) or one short side (`min(la, lb) ≤ _MUL_SCHOOLBOOK_MAX_SHORT`) use an all-GPU schoolbook kernel (`schoolbook_mul` — 32-bit limbs, 96-bit column sums). Larger operands use an **NTT** (number-theoretic transform) over the Goldilocks prime `p = 2^64 − 2^32 + 1`: `uint16` chunks, DIF forward / DIT inverse butterflies (no bit-reversal pass). Both NTT kernels work on 1024 coefficients in shared memory: `ntt_tile` runs the 10 local stages, `ntt_columns` up to `_NTT_COLUMN_STAGES` wider stages per pass. Twiddles come from small two-level tables of O(√n) entries per size, not an n/2-entry table. All arithmetic is mod `p` (128→64 bit reduction via `2^64 ≡ 2^32−1`, `2^96 ≡ −1`), so the convolution is **exact within the transform-length bound below** — no float rounding. Squaring (`a is b`) runs a single forward transform. Every path ends in `ColumnReducer`: one `*_to_limbs` kernel rewrites the column sums as the sum of two limb arrays, then the add path's prefix scan resolves the carries. Zero GPU→CPU syncs.
+- **Div/Mod**: dividends up to `_DIV_NEWTON_THRESHOLD_LIMBS` limbs are divided on the host with Python `int`. Above that, `NewtonReciprocal` approximates `2^p / b` from below (error < 4 units, proof in its comment): a host-computed seed of at most `_DIV_SEED_BITS` bits, then Newton steps that double the precision using truncated operands and no syncs. `Divider` uses one spare limb of precision, so the quotient estimate is exact or 1 too low.
 - **Compare**: parallel `atomicMax` encodes the highest differing index and which side is larger into a single `uint64`.
 
 ### Layer 2 — Python integer wrapper (`tabai/src/tabai_gpu/tabai_int.py`)
 
-`TabaiInt` wraps `GPUBigInt` and adds sign tracking (`_sign = ±1`). `_get_engine()` lazily reuses a `GPUBigInt` per Python thread, CUDA device and stream (threads share CuPy's default stream, so they must not share scratch). Scalar constants also belong to each engine. `TabaiInt` supports interop with Python `int` via `_coerce()`.
+`TabaiInt` wraps `GPUBigInt` and adds sign tracking (`_sign = ±1`). `_get_engine()` lazily reuses a `GPUBigInt` per Python thread, CUDA device and stream (threads share CuPy's default stream, so they must not share scratch). Scalar constants also belong to each engine. Binary operators accept Python `int` through the `_with_tabai_operand` decorator.
 
 ### Layer 3 — Utilities (`tabai/src/tabai_gpu/utils.py`)
 
@@ -78,19 +92,19 @@ tests are in `tests/test_benchmarks.py` and can run without CUDA.
 
 ## Key Constraints
 
-- `__pow__` uses left-to-right sliding-window exponentiation (window size `k` scales 1→6 with exponent bit length; precomputes odd powers of the base). The exponent is scanned on CPU, squarings/muls run via `GPUBigInt.mul`. Each product is cut to a host-computed bound on its limb count; without that, unused top limbs double with every squaring. Negative exponents raise `ValueError`.
+- `Exponentiator` uses left-to-right sliding-window exponentiation (window size `k` scales 1→6 with exponent bit length; precomputes odd powers of the base). The exponent is scanned on CPU, squarings/muls run via `Multiplier.mul`. Each product is cut to a host-computed bound on its limb count; without that, unused top limbs double with every squaring. Negative exponents raise `ValueError`.
 - `__divmod__` adjusts quotient/remainder to match Python's floor-division semantics (the quotient rounds toward negative infinity; a nonzero remainder has the divisor's sign).
-- NTT multiplication is exact: the kernels take signed 32-bit lengths, so `_mul_ntt` raises `ValueError` for transform lengths of 2^31 or more, which also keeps every column sum below `p`. The distributed path checks its own bounds in `_layout`. GPU memory is also a practical limit.
+- NTT multiplication is exact: the kernels take signed 32-bit lengths, so `NTTMultiplier` raises `ValueError` for transform lengths of 2^31 or more, which also keeps every column sum below `p`. The distributed path checks its own bounds in `_layout`. GPU memory is also a practical limit.
 - Thread/device/stream-local engines allocate GPU arrays lazily and reuse mutable scratch buffers and cached NTT tables. There is no library-wide CPU-only fallback. `to_cpu()` and `repr()` transfer the value to the host.
 - The public wrapper does not implement true division, bitwise/shift operators, three-argument modular `pow`, or `__int__`; use `to_cpu()` for conversion.
-- The `_trim` kernel uses `atomicMax` to find the last non-zero limb (top block first, full scan only if that is all zero) — always call `_trim` after any operation that may leave leading zero limbs. The public add/sub/mul paths skip that launch: `apply_carries` already reports the last non-zero limb of the top two blocks (`_trim_carried`). Trimming copies a small result out of a large buffer so the buffer can be freed.
+- `Trimmer.trim` uses `atomicMax` to find the last non-zero limb (top block first, full scan only if that is all zero) — always trim after any operation that may leave leading zero limbs. The public add/sub/mul paths skip that launch: `apply_carries` already reports the last non-zero limb of the top two blocks (`CarryResolver.trim_resolved`). Trimming copies a small result out of a large buffer so the buffer can be freed.
 
 ## Distributed multiplication
 
-`core._distributed_multiplier` is a `ContextVar` set by `multi_gpu`. `GPUBigInt.mul` keeps schoolbook dispatch first, then delegates eligible NTT products to that executor; internal pow/division products follow the same route. The executor partitions contiguous NTT coefficient intervals over a power-of-two number of devices, exchanges partner snapshots for cross-rank stages, and gathers coefficients to the primary engine's existing carry pipeline. Rank streams/buffers are independent. P2P copies use explicit streams; unavailable links use reusable pinned host staging, pipelined in 2 MiB chunks for large contiguous copies. The primary device, input arrays, and calling engine must agree.
+`multiplication._sharded_convolver` is a `ContextVar` set by `multi_gpu`. `Multiplier.mul` keeps schoolbook dispatch first, then delegates the convolution of eligible NTT products to that `_ShardedConvolver`; `transfer.DeviceCopier` does all copies between devices; internal pow/division products follow the same route. The executor partitions contiguous NTT coefficient intervals over a power-of-two number of devices, exchanges partner snapshots for cross-rank stages, and gathers coefficients to the primary engine's existing carry pipeline. Rank streams/buffers are independent. P2P copies use explicit streams; unavailable links use reusable pinned host staging, pipelined in 2 MiB chunks for large contiguous copies. The primary device, input arrays, and calling engine must agree.
 
 Do not treat logical ranks on one device as evidence of physical multi-GPU correctness or performance. `pytest tests/test_multi_gpu.py --require-multi-gpu -q` requires at least two visible CUDA devices; `benchmarks/bench_multi_gpu.py` compares identical inputs in fresh processes and records transfer counts and timing. The default 64 Mbit threshold was chosen after measuring two RTX 3090s with host staging: below it transfer overhead outweighed the saved computation. It remains configurable for other topologies. Two-device host-staged execution is validated; physical P2P and four-device execution are not validated on this VM.
 
-For two ranks, when an operand fits entirely in the lower input half, `_prepare_forward` distributes the uint16 input and constructs `u` / `u*w` directly, avoiding a uint64 exchange of zero padding. `_inverse_two` gathers only the upper rank and fuses the last inverse butterfly into the primary column buffer. Longer asymmetric operands use the generic forward exchange; more than two ranks use generic forward/inverse exchange. CPU staging buffers cannot be overwritten or grown until their previous upload event completes. Dedicated download streams overlap subsequent D2H chunks with prior H2D uploads; each source chunk must be complete before upload. Drain download and rank streams on failure/close. Single-device NTT carry resolution uses only the linear convolution plus a carry-out slot, excluding transform padding.
+For two ranks, when an operand fits entirely in the lower input half, `_load_and_transform_lower_half` distributes the uint16 input and constructs `u` / `u*w` directly, avoiding a uint64 exchange of zero padding. `_invert_two` gathers only the upper rank and fuses the last inverse butterfly into the primary column buffer. Longer asymmetric operands use the generic forward exchange; more than two ranks use generic forward/inverse exchange. CPU staging buffers cannot be overwritten or grown until their previous upload event completes. Dedicated download streams overlap subsequent D2H chunks with prior H2D uploads; each source chunk must be complete before upload. Drain download and rank streams on failure/close. Single-device NTT carry resolution uses only the linear convolution plus a carry-out slot, excluding transform padding.
 
 See [docs/performance.md](docs/performance.md) for the 2026-09-10 profile and verified before/after measurements. The original 64 Mbit distribution threshold remains configurable and is not a speed guarantee after kernel changes.

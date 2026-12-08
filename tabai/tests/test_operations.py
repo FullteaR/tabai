@@ -2,8 +2,8 @@ import pytest
 import random
 import cupy as cp
 import numpy as np
-from tabai_gpu import core
 from tabai_gpu.core import GPUBigInt
+from tabai_gpu.division import NewtonReciprocal
 from tabai_gpu.utils import int_to_gpu, gpu_to_int
 from tabai_gpu.tabai_int import TabaiInt
 
@@ -785,114 +785,59 @@ class TestMulEdgeCases:
 
 
 class TestCompareEdgeCases:
-    """Edge cases for GPUBigInt._compare."""
+    """Edge cases for GPUBigInt.compare."""
 
     def test_compare_equal(self, calc):
         a = (1 << 10000) - 1
-        assert calc._compare(int_to_gpu(a), int_to_gpu(a)) == 0
+        assert calc.compare(int_to_gpu(a), int_to_gpu(a)) == 0
 
     def test_compare_zero_zero(self, calc):
-        assert calc._compare(int_to_gpu(0), int_to_gpu(0)) == 0
+        assert calc.compare(int_to_gpu(0), int_to_gpu(0)) == 0
 
     def test_compare_differ_in_last_limb(self, calc):
         """Differ only in the most significant limb."""
         a = (1 << 10000) + (1 << 9999)
         b = (1 << 10000)
-        assert calc._compare(int_to_gpu(a), int_to_gpu(b)) == 1
-        assert calc._compare(int_to_gpu(b), int_to_gpu(a)) == -1
+        assert calc.compare(int_to_gpu(a), int_to_gpu(b)) == 1
+        assert calc.compare(int_to_gpu(b), int_to_gpu(a)) == -1
 
     def test_compare_differ_in_first_limb(self, calc):
         """Differ only in the least significant limb."""
         base = 1 << 10000
         a = base + 2
         b = base + 1
-        assert calc._compare(int_to_gpu(a), int_to_gpu(b)) == 1
-        assert calc._compare(int_to_gpu(b), int_to_gpu(a)) == -1
+        assert calc.compare(int_to_gpu(a), int_to_gpu(b)) == 1
+        assert calc.compare(int_to_gpu(b), int_to_gpu(a)) == -1
 
     def test_compare_different_lengths(self, calc):
         a = 1 << 10000   # many limbs
         b = 1             # 1 limb
-        assert calc._compare(int_to_gpu(a), int_to_gpu(b)) == 1
-        assert calc._compare(int_to_gpu(b), int_to_gpu(a)) == -1
+        assert calc.compare(int_to_gpu(a), int_to_gpu(b)) == 1
+        assert calc.compare(int_to_gpu(b), int_to_gpu(a)) == -1
 
     def test_compare_adjacent_values(self, calc):
         """Consecutive integers that differ by 1."""
         a = (1 << 5000) - 1
         b = 1 << 5000
-        assert calc._compare(int_to_gpu(a), int_to_gpu(b)) == -1
-        assert calc._compare(int_to_gpu(b), int_to_gpu(a)) == 1
+        assert calc.compare(int_to_gpu(a), int_to_gpu(b)) == -1
+        assert calc.compare(int_to_gpu(b), int_to_gpu(a)) == 1
 
 
 class TestBitLengthEdgeCases:
 
     def test_bit_length_zero(self, calc):
-        assert calc._bit_length(int_to_gpu(0)) == 0
+        assert calc.trimmer.trim_with_bit_length(int_to_gpu(0))[1] == 0
 
     def test_bit_length_one(self, calc):
-        assert calc._bit_length(int_to_gpu(1)) == 1
+        assert calc.trimmer.trim_with_bit_length(int_to_gpu(1))[1] == 1
 
     def test_bit_length_power_of_2(self, calc):
         for exp in [1, 31, 32, 33, 63, 64, 65, 1000, 10000]:
-            assert calc._bit_length(int_to_gpu(1 << exp)) == exp + 1
+            assert calc.trimmer.trim_with_bit_length(int_to_gpu(1 << exp))[1] == exp + 1
 
     def test_bit_length_power_of_2_minus_1(self, calc):
         for exp in [1, 31, 32, 33, 63, 64, 65, 1000, 10000]:
-            assert calc._bit_length(int_to_gpu((1 << exp) - 1)) == exp
-
-
-class TestShiftEdgeCases:
-
-    def test_shift_left_zero_bits(self, calc):
-        a = int_to_gpu(42)
-        result = calc._shift_left(a, 0)
-        assert gpu_to_int(result) == 42
-
-    def test_shift_left_by_one(self, calc):
-        a = (1 << 5000) + 1
-        result = gpu_to_int(calc._shift_left(int_to_gpu(a), 1))
-        assert result == a << 1
-
-    def test_shift_left_by_32(self, calc):
-        """Exact limb-aligned shift."""
-        a = (1 << 5000) + 123
-        result = gpu_to_int(calc._shift_left(int_to_gpu(a), 32))
-        assert result == a << 32
-
-    def test_shift_left_by_33(self, calc):
-        """Non-aligned shift crossing limb boundary."""
-        a = (1 << 5000) + 123
-        result = gpu_to_int(calc._shift_left(int_to_gpu(a), 33))
-        assert result == a << 33
-
-    def test_shift_left_large(self, calc):
-        a = (1 << 1000) - 1
-        result = gpu_to_int(calc._shift_left(int_to_gpu(a), 5000))
-        assert result == a << 5000
-
-    def test_shift_right_one_basic(self, calc):
-        a = 1024
-        result = gpu_to_int(calc._shift_right_one(int_to_gpu(a)))
-        assert result == 512
-
-    def test_shift_right_one_odd(self, calc):
-        """Shifting an odd number truncates the lowest bit."""
-        a = (1 << 5000) + 1
-        result = gpu_to_int(calc._shift_right_one(int_to_gpu(a)))
-        assert result == a >> 1
-
-    def test_shift_right_one_all_ones(self, calc):
-        a = (1 << 10000) - 1
-        result = gpu_to_int(calc._shift_right_one(int_to_gpu(a)))
-        assert result == a >> 1
-
-    def test_shift_right_one_power_of_2(self, calc):
-        a = 1 << 10000
-        result = gpu_to_int(calc._shift_right_one(int_to_gpu(a)))
-        assert result == a >> 1
-
-    def test_shift_right_one_one(self, calc):
-        result = gpu_to_int(calc._shift_right_one(int_to_gpu(1)))
-        assert result == 0
+            assert calc.trimmer.trim_with_bit_length(int_to_gpu((1 << exp) - 1))[1] == exp
 
 
 class TestDivmodEdgeCases:
@@ -1008,12 +953,13 @@ class TestDivmodNewtonPath:
 
 
 class TestNewtonReciprocal:
-    """GPUBigInt._reciprocal promises 0.5 <= 2^p/b - x < 4 at every step.  A small
+    """NewtonReciprocal promises 0.5 <= 2^p/b - x < 4 at every step.  A small
     seed forces many Newton steps at sizes where Python can check the bound."""
 
     @pytest.mark.parametrize("seed_bits", [70, 200, 4096])
     def test_error_bound(self, calc, monkeypatch, seed_bits):
-        monkeypatch.setattr("tabai_gpu.core._DIV_SEED_BITS", seed_bits)
+        monkeypatch.setattr("tabai_gpu.division._DIV_SEED_BITS", seed_bits)
+        reciprocal = NewtonReciprocal(calc.adder, calc.multiplier)
         rng = random.Random(seed_bits)
         for n_b in [1, 2, 31, 32, 33, 63, 64, 65, 95, 96, 97, 1000, 1023, 1024, 1025, 5000]:
             top = 1 << (n_b - 1)
@@ -1022,7 +968,7 @@ class TestNewtonReciprocal:
             for b in divisors:
                 for extra in [32, 33, 64, 100, 700, 2047, 6000]:
                     p = (n_b + extra + 31) // 32 * 32
-                    x = gpu_to_int(calc._reciprocal(int_to_gpu(b), n_b, p))
+                    x = gpu_to_int(reciprocal.compute(int_to_gpu(b), n_b, p))
                     error = (1 << p) - x * b        # (2^p/b - x) * b
                     assert b <= 2 * error and error < 4 * b, (n_b, b, p)
 
@@ -1069,7 +1015,7 @@ class TestProductCarries:
         for a, b in pairs:
             ga = cp.asarray(np.frombuffer(a.to_bytes(4 * la, "little"), dtype=np.uint32))
             gb = cp.asarray(np.frombuffer(b.to_bytes(4 * lb, "little"), dtype=np.uint32))
-            for product in (calc._mul_schoolbook(ga, gb), calc._mul_ntt(ga, gb)):
+            for product in (calc.multiplier.schoolbook.mul(ga, gb), calc.multiplier.ntt.mul(ga, gb)):
                 assert len(product) == la + lb
                 assert gpu_to_int(product) == a * b
 
@@ -1080,14 +1026,16 @@ class TestProductCarries:
     ])
     def test_dispatch(self, calc, monkeypatch, la, lb, ntt):
         used = []
-        for name in ("_mul_ntt", "_mul_schoolbook"):
-            def spy(*args, _name=name, _original=getattr(calc, name), **kwargs):
+        for name in ("ntt", "schoolbook"):
+            algorithm = getattr(calc.multiplier, name)
+
+            def spy(x, y, _name=name, _original=algorithm.mul):
                 used.append(_name)
-                return _original(*args, **kwargs)
-            monkeypatch.setattr(calc, name, spy)
+                return _original(x, y)
+            monkeypatch.setattr(algorithm, "mul", spy)
         a, b = (1 << 32 * la) - 1, (1 << 32 * lb) - 1
         assert gpu_to_int(calc.mul(int_to_gpu(a), int_to_gpu(b))) == a * b
-        assert used == ["_mul_ntt" if ntt else "_mul_schoolbook"]
+        assert used == ["ntt" if ntt else "schoolbook"]
 
     def test_maximal_columns(self, calc):
         """Column sums far above what a product can reach (up to 2^64 - 1)."""
@@ -1095,8 +1043,7 @@ class TestProductCarries:
         n_cols = 2 * n_limbs - 1
         for value in [(1 << 64) - 1, (1 << 48) - 1, 0xFFFF, 0xFFFFFFFF]:
             columns = cp.full(n_cols, value, dtype=cp.uint64)
-            actual = gpu_to_int(calc._finish_product(
-                core._columns16_to_limbs_kernel, columns, n_cols, n_limbs))
+            actual = gpu_to_int(calc.reducer.reduce16(columns, n_limbs))
             expected = sum(value << (16 * i) for i in range(n_cols))
             assert actual == expected % (1 << (32 * n_limbs))
 
@@ -1107,7 +1054,7 @@ class TestProductCarries:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(cp, "ascontiguousarray", lambda a: a)
             with pytest.raises(ValueError, match="index range"):
-                calc._mul_ntt(Huge(), Huge())
+                calc.multiplier.ntt.mul(Huge(), Huge())
 
 
 class TestTrim:
@@ -1119,7 +1066,7 @@ class TestTrim:
             limbs = cp.zeros(n, dtype=cp.uint32)
             if last >= 0:
                 limbs[:last + 1] = 1
-            trimmed, is_zero = calc._trim_z(limbs)
+            trimmed, is_zero = calc.trim(limbs)
             assert len(trimmed) == max(1, last + 1)
             assert is_zero == (last < 0)
 
@@ -1144,7 +1091,7 @@ class TestTrim:
     def test_small_result_releases_large_buffer(self, calc):
         limbs = cp.zeros(1 << 20, dtype=cp.uint32)
         limbs[0] = 7
-        trimmed = calc._trim(limbs)
+        trimmed, _ = calc.trim(limbs)
         assert gpu_to_int(trimmed) == 7
         assert trimmed.base is None
 
@@ -1166,13 +1113,13 @@ def test_engine_survives_out_of_memory(calc, monkeypatch):
             return real_empty(*args, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(core.cp, "empty", flaky)
+            patch.setattr(cp, "empty", flaky)
             try:
-                engine._mul_ntt(large, other)
+                engine.multiplier.ntt.mul(large, other)
             except MemoryError:
                 pass
         a, b = (1 << 300_000) - 1, (1 << 299_999) + 5
-        assert gpu_to_int(engine._mul_ntt(int_to_gpu(a), int_to_gpu(b))) == a * b
+        assert gpu_to_int(engine.multiplier.ntt.mul(int_to_gpu(a), int_to_gpu(b))) == a * b
 
 
 def _rand_bits(n: int) -> int:

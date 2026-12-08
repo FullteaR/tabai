@@ -120,8 +120,14 @@ All options and output formats are documented in [docs/benchmarks.md](docs/bench
 | File | Role |
 | --- | --- |
 | [tabai_int.py](tabai/src/tabai_gpu/tabai_int.py) | Public `TabaiInt` class, sign handling, operators, `int` interop |
-| [core.py](tabai/src/tabai_gpu/core.py) | `GPUBigInt` and the CUDA kernels, buffer and NTT-table reuse |
+| [core.py](tabai/src/tabai_gpu/core.py) | `GPUBigInt`, which assembles the parts below into one engine |
+| [addition.py](tabai/src/tabai_gpu/addition.py), [carry.py](tabai/src/tabai_gpu/carry.py) | Add / subtract and carry resolution |
+| [multiplication.py](tabai/src/tabai_gpu/multiplication.py), [columns.py](tabai/src/tabai_gpu/columns.py) | Choice of multiplication algorithm, column sums to limbs |
+| [ntt.py](tabai/src/tabai_gpu/ntt.py), [goldilocks.py](tabai/src/tabai_gpu/goldilocks.py) | Number-theoretic transform and its prime field |
+| [division.py](tabai/src/tabai_gpu/division.py), [power.py](tabai/src/tabai_gpu/power.py) | Newton division, sliding-window power |
+| [limbs.py](tabai/src/tabai_gpu/limbs.py), [runtime.py](tabai/src/tabai_gpu/runtime.py) | Trimming and comparison; kernel launch and scratch buffers |
 | [multi_gpu.py](tabai/src/tabai_gpu/multi_gpu.py) | Sharded NTT across GPUs and the `multi_gpu` context manager |
+| [transfer.py](tabai/src/tabai_gpu/transfer.py) | Copies between GPUs (P2P or through host memory) |
 | [utils.py](tabai/src/tabai_gpu/utils.py) | Conversion between Python `int` and GPU limb arrays |
 
 Magnitudes are stored on the GPU as little-endian `uint32` limb arrays; the sign is tracked in Python.
