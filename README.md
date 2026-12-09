@@ -1,6 +1,6 @@
 # tabai
 
-Arbitrary-precision integers on the GPU, for Python.
+GPU-accelerated arbitrary-precision integers for Python.
 
 [日本語](README_ja.md)
 
@@ -18,21 +18,41 @@ docker compose exec tabai bash
 ## Usage
 
 ```python
+from tabai_gpu import TabaiInt
+
+a = TabaiInt((1 << 4096) - 1)
+b = TabaiInt((1 << 2048) + 1)
+
+product = a * b
+print(product.to_cpu())          # back to a Python int
+
+total = a + b
+diff = b - a                     # negative values work too
+big = a ** 3
+
+q, r = divmod(a, b)
+assert q * b + r == a
+assert divmod(TabaiInt(-7), 3) == (-3, 2)   # same as Python
+
+mixed = 2 * a + 1                # Python ints are accepted directly
+assert mixed > a
+assert abs(-a) == a
+
+# Fermat primality test
+p = 2**11213 - 1
+assert pow(TabaiInt(3), p - 1, p) == 1
+```
+
+```python
+# Multiple GPUs
 from tabai_gpu import TabaiInt, multi_gpu
 
-a = TabaiInt(3**100000)
-b = TabaiInt(7**50000)
+a = TabaiInt((1 << 200_000_000) - 1)
+b = TabaiInt((1 << 200_000_000) + 7)
 
-a + b, a - b, a * b, a ** 3
-a // b, a % b, divmod(a, b)
-pow(a, 65537, b)
-a < b, a == b, -a, abs(a)
-a + 1                  # mixes with int
-
-(a * b).to_cpu()       # back to int
-
-with multi_gpu([0, 1]):
-    a * b
+# products below min_bits stay on one GPU (default: 64_000_000)
+with multi_gpu([0, 1], min_bits=10_000_000):
+    product = a * b
 ```
 
 ## Performance
@@ -49,7 +69,21 @@ Tesla T4, in ms.
 ## Tests and benchmarks
 
 ```bash
+# tests
 pytest tests
+
+# all operations: one GPU, GMP and Python int
+python benchmarks/benchmark.py --gpu-mode single --backends tabai gmpy2 python \
+    --bits 1000000 --pow-exponents 3
+
+# multiplication: one GPU and two GPUs
+python benchmarks/bench_mul.py --gpu-mode both --devices 0 1 --backends tabai --bits 100000000
+
+# selected operations, saved as JSON
+python benchmarks/benchmark.py --operations mul div powmod --bits 100000 1000000 \
+    --warmup 2 --repeat 7 --timeout 60 --output result.json
+
+# all options
 python benchmarks/benchmark.py --help
 ```
 

@@ -18,21 +18,41 @@ docker compose exec tabai bash
 ## 使い方
 
 ```python
+from tabai_gpu import TabaiInt
+
+a = TabaiInt((1 << 4096) - 1)
+b = TabaiInt((1 << 2048) + 1)
+
+product = a * b
+print(product.to_cpu())          # Python の int に戻す
+
+total = a + b
+diff = b - a                     # 負の数も扱える
+big = a ** 3
+
+q, r = divmod(a, b)
+assert q * b + r == a
+assert divmod(TabaiInt(-7), 3) == (-3, 2)   # Python と同じ結果
+
+mixed = 2 * a + 1                # Python の int をそのまま渡せる
+assert mixed > a
+assert abs(-a) == a
+
+# フェルマーテスト（素数判定）
+p = 2**11213 - 1
+assert pow(TabaiInt(3), p - 1, p) == 1
+```
+
+```python
+# 複数 GPU
 from tabai_gpu import TabaiInt, multi_gpu
 
-a = TabaiInt(3**100000)
-b = TabaiInt(7**50000)
+a = TabaiInt((1 << 200_000_000) - 1)
+b = TabaiInt((1 << 200_000_000) + 7)
 
-a + b, a - b, a * b, a ** 3
-a // b, a % b, divmod(a, b)
-pow(a, 65537, b)
-a < b, a == b, -a, abs(a)
-a + 1                  # int と混ぜて使える
-
-(a * b).to_cpu()       # int に戻す
-
-with multi_gpu([0, 1]):
-    a * b
+# min_bits 未満の乗算は 1 GPU で計算する（既定値は 64_000_000）
+with multi_gpu([0, 1], min_bits=10_000_000):
+    product = a * b
 ```
 
 ## 性能
@@ -49,7 +69,21 @@ Tesla T4、単位は ms。
 ## テストとベンチマーク
 
 ```bash
+# テスト
 pytest tests
+
+# 全演算を 1 GPU・GMP・Python int で比較
+python benchmarks/benchmark.py --gpu-mode single --backends tabai gmpy2 python \
+    --bits 1000000 --pow-exponents 3
+
+# 乗算を 1 GPU と 2 GPU で比較
+python benchmarks/bench_mul.py --gpu-mode both --devices 0 1 --backends tabai --bits 100000000
+
+# 演算を選んで JSON に保存
+python benchmarks/benchmark.py --operations mul div powmod --bits 100000 1000000 \
+    --warmup 2 --repeat 7 --timeout 60 --output result.json
+
+# 全オプション
 python benchmarks/benchmark.py --help
 ```
 
