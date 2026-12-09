@@ -1,4 +1,4 @@
-"""Exponentiation benchmark; use --help for shared CLI options."""
+"""Exponentiation and modular exponentiation benchmark; use --help for shared CLI options."""
 if __package__:
     from .runner import main as run_cli
 else:
@@ -6,7 +6,7 @@ else:
 
 
 def main(argv=None):
-    return run_cli(argv, operations=['pow'])
+    return run_cli(argv, operations=['pow', 'powmod'])
 
 
 if __name__ == '__main__':

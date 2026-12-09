@@ -59,15 +59,29 @@ class NTTMultiplier:
         self._b = Scratch()
 
     def mul(self, a, b):
-        is_square = a is b
         n_limbs = len(a) + len(b)
+        n = self._transform_length(n_limbs)
+        fa = self._transform(self._a, a, n)
+        fb = fa if a is b else self._transform(self._b, b, n)
+        return self._mul_transforms(fa, fb, n, n_limbs)
+
+    def by_fixed(self, b, len_a):
+        n_limbs = len_a + len(b)
+        n = self._transform_length(n_limbs)
+        # Not the shared self._b: products in between would overwrite it.
+        fb = self._transform(Scratch(), b, n)
+        return lambda a: self._mul_transforms(self._transform(self._a, a, n), fb, n, n_limbs)
+
+    @staticmethod
+    def _transform_length(n_limbs):
         n = 1 << (2 * n_limbs - 2).bit_length()
         # Not the field's own limit of 2^32: the kernels take signed 32-bit lengths.
         # Column sums then stay below 2^30 * (2^16 - 1)^2 < P, so the product is exact.
         if n >= 1 << 31:
             raise ValueError("operand size exceeds the current CUDA kernel index range")
-        fa = self._transform(self._a, a, n)
-        fb = fa if is_square else self._transform(self._b, b, n)
+        return n
+
+    def _mul_transforms(self, fa, fb, n, n_limbs):
         self._ntt.pointwise_scale(fa, fb, pow(n, -1, P), n)
         self._ntt.inverse(fa, n)
         return self._reducer.reduce16(fa, n_limbs)
@@ -89,14 +103,30 @@ class Multiplier:
         self._columns = columns
 
     def mul(self, a, b):
-        la, lb = len(a), len(b)
-        if (la * lb <= _MUL_SCHOOLBOOK_MAX_WORK
-                or min(la, lb) <= _MUL_SCHOOLBOOK_MAX_SHORT):
+        if self._is_schoolbook(len(a), len(b)):
             return self.schoolbook.mul(a, b)
-        convolver = _sharded_convolver.get()
-        if convolver is not None and 32 * max(la, lb) >= convolver.min_bits:
+        convolver = self._convolver_for(len(a), len(b))
+        if convolver is not None:
             return self.mul_sharded(convolver, a, b)
         return self.ntt.mul(a, b)
+
+    # Not mul(a, b) every time: it would transform the same b again for each product.
+    def by_fixed(self, b, len_a):
+        if (self._is_schoolbook(len_a, len(b))
+                or self._convolver_for(len_a, len(b)) is not None):
+            return lambda a: self.mul(a, b)
+        return self.ntt.by_fixed(b, len_a)
+
+    @staticmethod
+    def _is_schoolbook(la, lb):
+        return la * lb <= _MUL_SCHOOLBOOK_MAX_WORK or min(la, lb) <= _MUL_SCHOOLBOOK_MAX_SHORT
+
+    @staticmethod
+    def _convolver_for(la, lb):
+        convolver = _sharded_convolver.get()
+        if convolver is not None and 32 * max(la, lb) >= convolver.min_bits:
+            return convolver
+        return None
 
     def mul_sharded(self, convolver, a, b):
         columns = convolver.convolve(a, b, self._columns)

@@ -11,9 +11,9 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from .common import BIT_SIZES, DIV_BIT_SIZES, POW_BASE_BITS, POW_EXPONENTS, OPERATIONS, create_backend, run_case, format_time
+    from .common import BIT_SIZES, DIV_BIT_SIZES, POW_BASE_BITS, POW_EXPONENTS, POWMOD_BITS, OPERATIONS, create_backend, run_case, format_time
 else:
-    from common import BIT_SIZES, DIV_BIT_SIZES, POW_BASE_BITS, POW_EXPONENTS, OPERATIONS, create_backend, run_case, format_time
+    from common import BIT_SIZES, DIV_BIT_SIZES, POW_BASE_BITS, POW_EXPONENTS, POWMOD_BITS, OPERATIONS, create_backend, run_case, format_time
 
 
 def parse_args(argv=None, *, operations=OPERATIONS, gpu_mode='single', backends=None,
@@ -72,7 +72,8 @@ def cases_for(config):
     for operation in config['operations']:
         sizes = config['bits']
         if sizes is None:
-            sizes = POW_BASE_BITS if operation == 'pow' else DIV_BIT_SIZES if operation in ('div', 'mod') else BIT_SIZES
+            sizes = {'pow': POW_BASE_BITS, 'powmod': POWMOD_BITS,
+                     'div': DIV_BIT_SIZES, 'mod': DIV_BIT_SIZES}.get(operation, BIT_SIZES)
         for bits in sizes:
             for exponent in config['pow_exponents'] if operation == 'pow' else [None]:
                 cases.append({'operation': operation, 'bits': bits, 'exponent': exponent})

@@ -168,6 +168,6 @@ def test_cpu_cli_and_module_entry_use_identical_inputs(tmp_path):
         assert done.returncode == 0, done.stderr
     reports = [json.loads(p.read_text()) for p in files]
     first, second = [r['reports'][0]['rows'] for r in reports]
-    assert len(first) == len(second) == 16
+    assert len(first) == len(second) == 18
     assert [row['input_sha256'] for row in first] == [row['input_sha256'] for row in second]
     assert all(row['status'] == 'ok' and row['verified'] for row in first + second)

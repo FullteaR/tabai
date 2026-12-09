@@ -27,21 +27,21 @@ docker compose exec -T tabai python benchmarks/bench_pow.py --gpu-mode single --
 
 `single` は GPU ID を 1 個、`multi` / `both` は異なる GPU ID を `2, 4, ...` 個指定します。番号はプロセスから見える CUDA の番号です。`--devices` を省いた場合は単一モードで `[0]`、複数・比較モードで `[0, 1]` を使います。`--mode` は `--gpu-mode` の別名です。
 
-加減算・比較は単一 GPU のままです。乗算・二乗・累乗・除算・剰余の内部乗算が分散対象になります。既定では長い方のオペランドが 64 Mbit 未満なら分散しません。小さい入力で分散経路そのものを確認する場合は `--min-bits 0` を指定します。ただし筆算方式の乗算は単一 GPU に残ります。
+加減算・比較は単一 GPU のままです。乗算・二乗・累乗・べき剰余・除算・剰余の内部乗算が分散対象になります。既定では長い方のオペランドが 64 Mbit 未満なら分散しません。小さい入力で分散経路そのものを確認する場合は `--min-bits 0` を指定します。ただし筆算方式の乗算は単一 GPU に残ります。
 
 ## スクリプトと演算
 
 | スクリプト | 既定の演算 |
 | --- | --- |
-| `benchmark.py` | `add`, `sub`, `mul`, `square`, `div`, `mod`, `pow` |
+| `benchmark.py` | `add`, `sub`, `mul`, `square`, `div`, `mod`, `pow`, `powmod` |
 | `bench_add.py` | 加算 |
 | `bench_sub.py` | 同じビット数の正整数を `a > b` に揃えた減算 |
 | `bench_mul.py` | 乗算と同一オブジェクトの二乗 |
 | `bench_div.py` | 切り捨て除算と剰余 |
-| `bench_pow.py` | 累乗 |
+| `bench_pow.py` | 累乗とべき剰余 |
 | `bench_multi_gpu.py` | 単一・複数 GPU の乗算・二乗・3 乗・除算の比較 |
 
-`--operations mul square pow` のように演算を上書きできます。`div` は `//`、`mod` は `%` を表します。
+`--operations mul square pow` のように演算を上書きできます。`div` は `//`、`mod` は `%`、`powmod` は 3 引数の `pow(a, e, m)` を表します。`powmod` では `--bits` が `m` の長さで、指数は常に 256 bit の乱数です。
 
 `bench_multi_gpu.py` も共通処理を利用します。既定は `--gpu-mode both --backends tabai`、入力は 1 / 10 / 100 Mbit、指数は 3 です。1 枚しかない環境では `--gpu-mode single --devices 0` を指定します。
 

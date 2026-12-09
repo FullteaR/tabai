@@ -12,12 +12,12 @@ _DIV_SEED_BITS = 16384
 
 
 class Divider:
-    def __init__(self, adder, multiplier, trimmer, comparator):
+    def __init__(self, adder, multiplier, trimmer, comparator, reciprocal):
         self._adder = adder
         self._multiplier = multiplier
         self._trimmer = trimmer
         self._comparator = comparator
-        self._reciprocal = NewtonReciprocal(adder, multiplier)
+        self._reciprocal = reciprocal
         self._one = int_to_gpu(1)
 
     def divmod(self, a, b):

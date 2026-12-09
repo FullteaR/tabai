@@ -67,7 +67,8 @@ tests are in `tests/test_benchmarks.py` and can run without CUDA.
 | `multiplication.py` | `Multiplier`, `SchoolbookMultiplier`, `NTTMultiplier` | dispatch and the two algorithms |
 | `ntt.py`, `goldilocks.py` | `NTT` | transforms, twiddle tables; field arithmetic |
 | `division.py` | `Divider`, `NewtonReciprocal` | divmod |
-| `power.py` | `Exponentiator` | sliding-window pow |
+| `power.py` | `sliding_window`, `Exponentiator` | sliding-window scan, pow |
+| `modular.py` | `ModularExponentiator`, `BarrettResidues` | three-argument pow; products modulo a fixed `m` |
 | `limbs.py` | `Trimmer`, `Comparator` | leading zeros, comparison |
 | `runtime.py` | `Scratch` | kernel launch helper, growing buffers |
 
@@ -76,6 +77,7 @@ Big integers are represented as little-endian arrays of `uint32` limbs on the GP
 - **Add/Sub**: parallel prefix scan (`compute_states` → `block_scan` → `propagate` → `apply_carries`). The scan propagates carry/borrow across limbs without sequential chaining.
 - **Mul**: operands with little work (`la*lb ≤ _MUL_SCHOOLBOOK_MAX_WORK`) or one short side (`min(la, lb) ≤ _MUL_SCHOOLBOOK_MAX_SHORT`) use an all-GPU schoolbook kernel (`schoolbook_mul` — 32-bit limbs, 96-bit column sums). Larger operands use an **NTT** (number-theoretic transform) over the Goldilocks prime `p = 2^64 − 2^32 + 1`: `uint16` chunks, DIF forward / DIT inverse butterflies (no bit-reversal pass). Both NTT kernels work on 1024 coefficients in shared memory: `ntt_tile` runs the 10 local stages, `ntt_columns` up to `_NTT_COLUMN_STAGES` wider stages per pass. Twiddles come from small two-level tables of O(√n) entries per size, not an n/2-entry table. All arithmetic is mod `p` (128→64 bit reduction via `2^64 ≡ 2^32−1`, `2^96 ≡ −1`), so the convolution is **exact within the transform-length bound below** — no float rounding. Squaring (`a is b`) runs a single forward transform. Every path ends in `ColumnReducer`: one `*_to_limbs` kernel rewrites the column sums as the sum of two limb arrays, then the add path's prefix scan resolves the carries. Zero GPU→CPU syncs.
 - **Div/Mod**: dividends up to `_DIV_NEWTON_THRESHOLD_LIMBS` limbs are divided on the host with Python `int`. Above that, `NewtonReciprocal` approximates `2^p / b` from below (error < 4 units, proof in its comment): a host-computed seed of at most `_DIV_SEED_BITS` bits, then Newton steps that double the precision using truncated operands and no syncs. `Divider` uses one spare limb of precision, so the quotient estimate is exact or 1 too low.
+- **Modular pow**: moduli up to `_MODPOW_HOST_MAX_LIMBS` limbs use Python `pow` on the host. Above that, `BarrettResidues` computes the reciprocal once and keeps residues below `(1 + 2^-29) m` instead of `m` (proof in its comment), so no step syncs; one comparison at the end gives the canonical result. `Multiplier.by_fixed` keeps the NTT of the modulus and of its reciprocal, so a step takes six transforms, not eight.
 - **Compare**: parallel `atomicMax` encodes the highest differing index and which side is larger into a single `uint64`.
 
 ### Layer 2 — Python integer wrapper (`tabai/src/tabai_gpu/tabai_int.py`)
@@ -92,11 +94,11 @@ Big integers are represented as little-endian arrays of `uint32` limbs on the GP
 
 ## Key Constraints
 
-- `Exponentiator` uses left-to-right sliding-window exponentiation (window size `k` scales 1→6 with exponent bit length; precomputes odd powers of the base). The exponent is scanned on CPU, squarings/muls run via `Multiplier.mul`. Each product is cut to a host-computed bound on its limb count; without that, unused top limbs double with every squaring. Negative exponents raise `ValueError`.
+- `sliding_window` is left-to-right, for any `mul` (window size `k` scales 1→8 with exponent bit length; precomputes odd powers of the base). The exponent is scanned on CPU. `Exponentiator` runs it on `Multiplier.mul`: each product is cut to a host-computed bound on its limb count; without that, unused top limbs double with every squaring. Negative exponents raise `ValueError`.
 - `__divmod__` adjusts quotient/remainder to match Python's floor-division semantics (the quotient rounds toward negative infinity; a nonzero remainder has the divisor's sign).
 - NTT multiplication is exact: the kernels take signed 32-bit lengths, so `NTTMultiplier` raises `ValueError` for transform lengths of 2^31 or more, which also keeps every column sum below `p`. The distributed path checks its own bounds in `_layout`. GPU memory is also a practical limit.
-- Thread/device/stream-local engines allocate GPU arrays lazily and reuse mutable scratch buffers and cached NTT tables. There is no library-wide CPU-only fallback. `to_cpu()` and `repr()` transfer the value to the host.
-- The public wrapper does not implement true division, bitwise/shift operators, three-argument modular `pow`, or `__int__`; use `to_cpu()` for conversion.
+- Thread/device/stream-local engines allocate GPU arrays lazily and reuse mutable scratch buffers and cached NTT tables. There is no library-wide CPU-only fallback. `to_cpu()` transfers the value to the host; `repr()` does so only up to 2048 bits and otherwise reads the first and last limbs.
+- The public wrapper does not implement true division, bitwise/shift operators, or `__int__`; use `to_cpu()` for conversion.
 - `Trimmer.trim` uses `atomicMax` to find the last non-zero limb (top block first, full scan only if that is all zero) — always trim after any operation that may leave leading zero limbs. The public add/sub/mul paths skip that launch: `apply_carries` already reports the last non-zero limb of the top two blocks (`CarryResolver.trim_resolved`). Trimming copies a small result out of a large buffer so the buffer can be freed.
 
 ## Distributed multiplication

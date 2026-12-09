@@ -8,6 +8,10 @@ import cupy as cp
 from .core import GPUBigInt
 from .utils import int_to_gpu, gpu_to_int
 
+# 2048 bits are 617 digits.  Not more: Python can be set to reject integers of more than
+# 640 digits, and repr must not raise.
+_REPR_MAX_DECIMAL_LIMBS = 64
+
 # Not one engine per device: threads share CuPy's default stream and would overwrite
 # each other's scratch.  Not created on import: that would bind it to the GPU that
 # happens to be current then.
@@ -82,7 +86,13 @@ class TabaiInt:
         return val if self._sign == 1 else -val
 
     def __repr__(self) -> str:
-        return f"TabaiInt({self.to_cpu()})"
+        if len(self._gpu) <= _REPR_MAX_DECIMAL_LIMBS:
+            return f"TabaiInt({self.to_cpu()})"
+        # Not the leading decimal digits: they need a division by a huge power of ten.
+        head, tail = gpu_to_int(self._gpu[-2:]), gpu_to_int(self._gpu[:2])
+        bits = 32 * (len(self._gpu) - 2) + head.bit_length()
+        sign = "-" if self._sign < 0 else ""
+        return f"TabaiInt({sign}0x{head:x}...{tail:016x}, {bits} bits)"
 
     # Unary operators do not copy the magnitude: nothing writes to it after construction.
     def __neg__(self) -> TabaiInt:
@@ -139,21 +149,38 @@ class TabaiInt:
         return divmod(self, other)[1]
 
     # The exponent is not coerced: it is scanned on the host, so an int stays there.
-    def __pow__(self, other: TabaiInt | int) -> TabaiInt:
+    def __pow__(self, other: TabaiInt | int,
+                modulus: TabaiInt | int | None = None) -> TabaiInt:
         if isinstance(other, TabaiInt):
             exp = other.to_cpu()
         elif isinstance(other, int):
             exp = int(other)
         else:
             return NotImplemented
+        if not isinstance(modulus, (TabaiInt, int, type(None))):
+            return NotImplemented
         if exp < 0:
             raise ValueError("negative exponent is not supported")
+        if modulus is not None:
+            return self._pow_mod(
+                exp, modulus if isinstance(modulus, TabaiInt) else TabaiInt(modulus))
         if exp == 0:
             return TabaiInt(1)
         if exp == 1:
             return self._from_trimmed(self._gpu, self._zero, self._sign)
         return self._from_trimmed(*_get_engine().pow_trimmed(self._gpu, exp),
                                   self._sign if exp & 1 else 1)
+
+    def _pow_mod(self, exp: int, modulus: TabaiInt) -> TabaiInt:
+        if not modulus:
+            raise ValueError("pow() 3rd argument cannot be 0")
+        if exp == 0:
+            return TabaiInt(1) % modulus
+        magnitude = abs(modulus)
+        residue = self % magnitude
+        power = self._from_trimmed(
+            *_get_engine().pow_mod_trimmed(residue._gpu, exp, magnitude._gpu), 1)
+        return power + modulus if modulus._sign < 0 and power else power
 
     def __radd__(self, other: int) -> TabaiInt:
         return self.__add__(other)
@@ -179,9 +206,10 @@ class TabaiInt:
     def __rdivmod__(self, other: int) -> tuple[TabaiInt, TabaiInt]:
         return other.__divmod__(self)
 
-    @_with_tabai_operand
-    def __rpow__(self, other: int) -> TabaiInt:
-        return other.__pow__(self)
+    def __rpow__(self, other: int, modulus: TabaiInt | int | None = None) -> TabaiInt:
+        if not isinstance(other, int):
+            return NotImplemented
+        return TabaiInt(other).__pow__(self, modulus)
 
     def _compare(self, other: TabaiInt) -> int:
         if self._sign != other._sign:
