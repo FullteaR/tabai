@@ -1,8 +1,9 @@
 from .addition import Adder
 from .carry import CarryResolver
 from .columns import ColumnReducer
-from .division import Divider
+from .division import Divider, NewtonReciprocal
 from .limbs import Comparator, Trimmer
+from .modular import ModularExponentiator
 from .multiplication import Multiplier, NTTMultiplier, SchoolbookMultiplier
 from .ntt import NTT
 from .power import Exponentiator
@@ -27,7 +28,11 @@ class GPUBigInt:
             NTTMultiplier(self.reducer, self.ntt),
             self.reducer, columns)
         self.exponentiator = Exponentiator(self.multiplier, self.trimmer)
-        self.divider = Divider(self.adder, self.multiplier, self.trimmer, self.comparator)
+        reciprocal = NewtonReciprocal(self.adder, self.multiplier)
+        self.divider = Divider(
+            self.adder, self.multiplier, self.trimmer, self.comparator, reciprocal)
+        self.modular_exponentiator = ModularExponentiator(
+            self.adder, self.multiplier, self.trimmer, self.comparator, reciprocal)
 
     def add(self, a, b):
         return self.adder.add(a, b)
@@ -52,6 +57,9 @@ class GPUBigInt:
 
     def pow_trimmed(self, base, exp):
         return self.exponentiator.pow_trimmed(base, exp)
+
+    def pow_mod_trimmed(self, residue, exp, modulus):
+        return self.modular_exponentiator.pow_trimmed(residue, exp, modulus)
 
     def trim(self, limbs):
         return self.trimmer.trim(limbs)

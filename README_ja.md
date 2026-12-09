@@ -15,6 +15,7 @@ Python の `int` と同じ感覚で使える `TabaiInt` クラスを提供し、
 | 加算・減算・乗算 | `+`, `-`, `*` |
 | 切り捨て除算・剰余 | `//`, `%`, `divmod(a, b)` |
 | 非負整数乗 | `**`, `pow(a, b)` |
+| べき剰余（指数は非負、`a` は `TabaiInt`） | `pow(a, e, m)` |
 | 符号反転・絶対値 | `-a`, `abs(a)` |
 | 比較・真偽値 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `bool(a)` |
 
@@ -58,12 +59,15 @@ q, r = divmod(TabaiInt(-7), 3)   # (-3, 2) — Python と同じ結果
 big = a ** 3
 mixed = a + 1                    # Python の int をそのまま渡せる
 assert mixed > a
+
+p = 2**11213 - 1
+assert pow(TabaiInt(3), p - 1, p) == 1   # フェルマーテスト（素数判定）
 ```
 
 ### 複数 GPU を使う
 
 `multi_gpu` のスコープ内では、大きな乗算の NTT が指定した GPU に分割されます
-（`**`、`//`、`%` の内部で行われる乗算にも適用されます）。
+（`**`、`pow(a, e, m)`、`//`、`%` の内部で行われる乗算にも適用されます）。
 
 ```python
 from tabai_gpu import TabaiInt, multi_gpu
@@ -125,6 +129,7 @@ python3 tabai/benchmarks/benchmark.py --backends python gmpy2 --bits 1000 10000
 | [multiplication.py](tabai/src/tabai_gpu/multiplication.py), [columns.py](tabai/src/tabai_gpu/columns.py) | 乗算方式の選択、列の和から桁への変換 |
 | [ntt.py](tabai/src/tabai_gpu/ntt.py), [goldilocks.py](tabai/src/tabai_gpu/goldilocks.py) | NTT とその素数体 |
 | [division.py](tabai/src/tabai_gpu/division.py), [power.py](tabai/src/tabai_gpu/power.py) | Newton 法の除算、スライディングウィンドウ法の累乗 |
+| [modular.py](tabai/src/tabai_gpu/modular.py) | べき剰余 |
 | [limbs.py](tabai/src/tabai_gpu/limbs.py), [runtime.py](tabai/src/tabai_gpu/runtime.py) | 先頭ゼロの除去と比較、カーネル起動と作業バッファ |
 | [multi_gpu.py](tabai/src/tabai_gpu/multi_gpu.py) | NTT の GPU 間分割と `multi_gpu` コンテキストマネージャ |
 | [transfer.py](tabai/src/tabai_gpu/transfer.py) | GPU 間のコピー（P2P またはホストメモリ経由） |
@@ -137,8 +142,12 @@ python3 tabai/benchmarks/benchmark.py --backends python gmpy2 --bits 1000 10000
   すべて剰余演算なので、浮動小数点の丸めは発生しません。
 - **除算・剰余** — Newton–Raphson 法で逆数を求め、必要なら商に 1 を足して補正します。小さい被除数は CPU で計算します。
 - **累乗** — 指数を CPU で読み取り、スライディングウィンドウ法で GPU の乗算・二乗を繰り返します。
+- **べき剰余** — 同じ方法に Barrett 還元を組み合わせます。法の逆数は最初に 1 回だけ求め、途中で GPU の完了を待ちません。
+  10,240 bit 以下の法は CPU で計算します。
 
-公開クラスに未実装のもの：`/`、ビット演算・シフト、3 引数の `pow(a, b, mod)`、`int(a)`。
+`repr()` は 2048 bit を超える値を、16 進の先頭・末尾の桁とビット数で表示します。
+
+公開クラスに未実装のもの：`/`、ビット演算・シフト、負の指数、`int(a)`。
 Python の整数へは `to_cpu()` で変換します。
 
 ## ドキュメント

@@ -15,6 +15,7 @@ transform) and can be split across several GPUs.
 | Add, subtract, multiply | `+`, `-`, `*` |
 | Floor division, modulo | `//`, `%`, `divmod(a, b)` |
 | Power (non-negative exponent) | `**`, `pow(a, b)` |
+| Modular power (non-negative exponent, `a` must be a `TabaiInt`) | `pow(a, e, m)` |
 | Negation, absolute value | `-a`, `abs(a)` |
 | Comparison, truth value | `==`, `!=`, `<`, `<=`, `>`, `>=`, `bool(a)` |
 
@@ -58,12 +59,15 @@ q, r = divmod(TabaiInt(-7), 3)   # (-3, 2) — same as Python
 big = a ** 3
 mixed = a + 1                    # Python ints are accepted directly
 assert mixed > a
+
+p = 2**11213 - 1
+assert pow(TabaiInt(3), p - 1, p) == 1   # Fermat primality test
 ```
 
 ### Multiple GPUs
 
 Inside a `multi_gpu` scope, large NTT multiplications are sharded across the given devices
-(this also covers the multiplications inside `**`, `//` and `%`):
+(this also covers the multiplications inside `**`, `pow(a, e, m)`, `//` and `%`):
 
 ```python
 from tabai_gpu import TabaiInt, multi_gpu
@@ -125,6 +129,7 @@ All options and output formats are documented in [docs/benchmarks.md](docs/bench
 | [multiplication.py](tabai/src/tabai_gpu/multiplication.py), [columns.py](tabai/src/tabai_gpu/columns.py) | Choice of multiplication algorithm, column sums to limbs |
 | [ntt.py](tabai/src/tabai_gpu/ntt.py), [goldilocks.py](tabai/src/tabai_gpu/goldilocks.py) | Number-theoretic transform and its prime field |
 | [division.py](tabai/src/tabai_gpu/division.py), [power.py](tabai/src/tabai_gpu/power.py) | Newton division, sliding-window power |
+| [modular.py](tabai/src/tabai_gpu/modular.py) | Modular power |
 | [limbs.py](tabai/src/tabai_gpu/limbs.py), [runtime.py](tabai/src/tabai_gpu/runtime.py) | Trimming and comparison; kernel launch and scratch buffers |
 | [multi_gpu.py](tabai/src/tabai_gpu/multi_gpu.py) | Sharded NTT across GPUs and the `multi_gpu` context manager |
 | [transfer.py](tabai/src/tabai_gpu/transfer.py) | Copies between GPUs (P2P or through host memory) |
@@ -138,9 +143,13 @@ Magnitudes are stored on the GPU as little-endian `uint32` limb arrays; the sign
 - **Divide / modulo** — Newton–Raphson reciprocal, then at most one +1 quotient correction. Small dividends are
   divided on the CPU.
 - **Power** — sliding-window exponentiation driven from the CPU, with GPU multiplies and squarings.
+- **Modular power** — the same exponentiation with Barrett reduction. The reciprocal of the modulus is computed
+  once, and no step waits for the GPU. Moduli up to 10,240 bits are handled on the CPU.
 
-Not implemented on the public class: `/`, bitwise and shift operators, three-argument
-`pow(a, b, mod)`, and `int(a)` — use `to_cpu()` to get a Python `int`.
+`repr()` shows values above 2048 bits as their first and last hex digits plus the bit length.
+
+Not implemented on the public class: `/`, bitwise and shift operators, negative
+exponents, and `int(a)` — use `to_cpu()` to get a Python `int`.
 
 ## Documentation
 

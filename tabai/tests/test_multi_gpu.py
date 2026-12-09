@@ -106,6 +106,7 @@ def test_public_arithmetic_and_context_restore(devices, monkeypatch):
         ga, gb = TabaiInt(a), TabaiInt(b)
         assert (ga * gb).to_cpu() == a * b
         assert (ga ** 3).to_cpu() == a ** 3
+        assert pow(ga, 3, gb).to_cpu() == pow(a, 3, b)
         q, r = divmod(ga, gb)
         assert (q.to_cpu(), r.to_cpu()) == divmod(a, b)
         assert (ga + gb).to_cpu() == a + b

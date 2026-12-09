@@ -14,7 +14,9 @@ BIT_SIZES = [1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000,
 DIV_BIT_SIZES = BIT_SIZES[:-1]
 POW_BASE_BITS = BIT_SIZES[:5]
 POW_EXPONENTS = [2, 3, 10, 20]
-OPERATIONS = ("add", "sub", "mul", "square", "div", "mod", "pow")
+POWMOD_BITS = BIT_SIZES[:4]
+POWMOD_EXPONENT_BITS = 256
+OPERATIONS = ("add", "sub", "mul", "square", "div", "mod", "pow", "powmod")
 
 
 def random_int(bits, rng):
@@ -38,6 +40,9 @@ def make_inputs(case, seed):
         return (a,)
     if op == 'pow':
         return a, exponent
+    if op == 'powmod':
+        # Not as long as the modulus: one run would take minutes to hours.
+        return a, random_int(POWMOD_EXPONENT_BITS, rng), random_int(bits, rng)
     b = random_int(max(1, bits // 2) if op in ('div', 'mod') else bits, rng)
     if op == 'sub':
         a, b = max(a, b), min(a, b)
@@ -64,7 +69,7 @@ def square(value):
 
 OP_FUNCTIONS = {'add': operator.add, 'sub': operator.sub, 'mul': operator.mul,
                 'div': operator.floordiv, 'mod': operator.mod, 'pow': operator.pow,
-                'square': square}
+                'powmod': pow, 'square': square}
 
 
 def calculate(operation, values):

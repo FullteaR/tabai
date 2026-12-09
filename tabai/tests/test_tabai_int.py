@@ -527,6 +527,16 @@ class TestReprEdgeCases:
         val = 10**100
         assert repr(TabaiInt(val)) == f"TabaiInt({val})"
 
+    def test_repr_ignores_python_digit_limit(self):
+        limit = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        try:
+            assert repr(TabaiInt((1 << 2048) - 1)).startswith("TabaiInt(3231700607")
+            assert (repr(TabaiInt(-(0xabc << 100_000) - 0x12))
+                    == "TabaiInt(-0xabc00000000...0000000000000012, 100012 bits)")
+        finally:
+            sys.set_int_max_str_digits(limit)
+
 
 # =========================================================================
 # Truthiness, trivial and small-base powers, threads

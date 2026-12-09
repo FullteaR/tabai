@@ -6,9 +6,42 @@ from .utils import gpu_to_int
 # Entry k-1 is the longest exponent, in bits, for which a k-bit window is used.
 # Not one fixed window: k bits cost 2^(k-1) - 1 extra products up front, which short
 # exponents never earn back.
-_POW_WINDOW_LIMITS = (8, 24, 70, 196, 540)
+# Not more than 8 bits: each further bit doubles the table in GPU memory and saves at
+# most 1% of the products.
+_POW_WINDOW_LIMITS = (8, 24, 70, 196, 540, 1792, 4608)
 
 _LOG2_FRACTION_BITS = 40
+
+
+def sliding_window(mul, base, exp):
+    # Not exp >> i for each bit: every shift copies the whole exponent, which is as long
+    # as the modulus in a primality test.
+    bits = f"{exp:b}"
+    k = 1 + bisect_left(_POW_WINDOW_LIMITS, len(bits))
+    odd_powers = [base]
+    if k > 1:
+        base_squared = mul(base, base)
+        for _ in range(3, 1 << k, 2):
+            odd_powers.append(mul(odd_powers[-1], base_squared))
+
+    # Not started from 1: the squarings of 1 would be wasted launches.
+    result = None
+    i = 0
+    while i < len(bits):
+        if bits[i] == "0":
+            result = mul(result, result)
+            i += 1
+            continue
+        window = bits[i:i + k].rstrip("0")
+        odd_power = odd_powers[int(window, 2) >> 1]
+        if result is None:
+            result = odd_power
+        else:
+            for _ in window:
+                result = mul(result, result)
+            result = mul(result, odd_power)
+        i += len(window)
+    return result
 
 
 class Exponentiator:
@@ -25,11 +58,14 @@ class Exponentiator:
         # Not the full len(x) + len(y) limbs: the unused top limbs double with every
         # squaring, so 3**n would need n limbs.  Not trimmed either: that would cost a
         # GPU->CPU sync per product.
-        def mul(x, y, e):
+        def mul(x, y):
+            (x_limbs, x_exp), (y_limbs, y_exp) = x, y
+            e = x_exp + y_exp
             max_bits = e * log2_base >> _LOG2_FRACTION_BITS
-            return self._multiplier.mul(x, y)[:max_bits // 32 + 1]
+            return self._multiplier.mul(x_limbs, y_limbs)[:max_bits // 32 + 1], e
 
-        return self._trimmer.trim(self._sliding_window(mul, base, exp))
+        power, _ = sliding_window(mul, (base, 1), exp)
+        return self._trimmer.trim(power)
 
     @staticmethod
     def _log2_upper_bound(n_limbs, top):
@@ -38,35 +74,3 @@ class Exponentiator:
         # math.log2 alone is not an upper bound: it may round down, hence the + 1.
         return ((32 * low_limbs << _LOG2_FRACTION_BITS) + 1
                 + math.ceil(fraction * (1 << _LOG2_FRACTION_BITS)))
-
-    @staticmethod
-    def _sliding_window(mul, base, exp):
-        i = exp.bit_length()
-        k = 1 + bisect_left(_POW_WINDOW_LIMITS, i)
-        odd_powers = [base]
-        if k > 1:
-            base_squared = mul(base, base, 2)
-            for e in range(3, 1 << k, 2):
-                odd_powers.append(mul(odd_powers[-1], base_squared, e))
-
-        # Not started from 1: the squarings of 1 would be wasted launches.
-        result = None
-        while i:
-            if not (exp >> (i - 1)) & 1:
-                i -= 1
-                result = mul(result, result, exp >> i)
-                continue
-            j = max(0, i - k)
-            while not (exp >> j) & 1:
-                j += 1
-            window = (exp >> j) & ((1 << (i - j)) - 1)
-            if result is None:
-                result = odd_powers[window >> 1]
-            else:
-                e = exp >> i
-                for _ in range(i - j):
-                    e *= 2
-                    result = mul(result, result, e)
-                result = mul(result, odd_powers[window >> 1], e + window)
-            i = j
-        return result
