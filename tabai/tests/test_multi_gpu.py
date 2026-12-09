@@ -48,18 +48,27 @@ def test_distributed_forward_and_inverse(executor):
             with cp.cuda.Device(rank.device_id), rank.stream:
                 rank.ensure(size)
                 rank.a[:size] = cp.asarray(np.array(values[i * size:(i + 1) * size], dtype=np.uint64))
-        executor._forward("a", n, size)
+        executor._forward_cross_stages("a", n, size)
+        executor.synchronize()
+        distributed = []
+        for rank in executor.ranks:
+            with cp.cuda.Device(rank.device_id), rank.stream:
+                distributed.append(rank.a[:size].copy())
+                rank.ntt.forward(rank.a, size)
         executor.synchronize()
         actual = np.concatenate([rank.a[:size].get() for rank in executor.ranks])
         root = pow(7, (P - 1) // n, P)
         expected = values.copy()
         ref_ntt_dif(expected, [pow(root, k, P) for k in range(max(1, n // 2))])
         assert actual.tolist() == expected
-        executor._inverse("a", n, size)
+        for rank, part in zip(executor.ranks, distributed):
+            with cp.cuda.Device(rank.device_id), rank.stream:
+                rank.a[:size] = part
+                rank.ntt.multiply(rank.a, cp.ones(size, dtype=cp.uint64), pow(n, -1, P), size)
+        executor._inverse_cross_stages("a", n, size)
         executor.synchronize()
         actual = np.concatenate([rank.a[:size].get() for rank in executor.ranks])
-        inv_n = pow(n, P - 2, P)
-        assert [int(v) * inv_n % P for v in actual] == values
+        assert actual.tolist() == values
 
 
 def test_products_carries_boundaries_and_buffer_reuse(executor):
@@ -75,7 +84,7 @@ def test_products_carries_boundaries_and_buffer_reuse(executor):
     pairs.extend([(17, (1 << 200_003) - 1), ((1 << 200_003) - 1, 17)])
     for a, b in pairs:
         ga, gb = int_to_gpu(a), int_to_gpu(b)
-        product = engine.multiplier.mul_sharded(executor, ga, gb)
+        product = engine.multiplier.mul_sharded(executor, ga, gb, len(ga) + len(gb))
         assert gpu_to_int(product) == a * b
         results.append((product, a * b))
         assert gpu_to_int(ga) == a and gpu_to_int(gb) == b
@@ -88,10 +97,10 @@ def test_square_and_noncontiguous_inputs(executor):
     engine = GPUBigInt()
     value = (1 << 200_017) - 1
     ga = int_to_gpu(value)
-    assert gpu_to_int(engine.multiplier.mul_sharded(executor, ga, ga)) == value * value
+    assert gpu_to_int(engine.multiplier.mul_sharded(executor, ga, ga, 2 * len(ga))) == value * value
     padded = cp.zeros(2 * len(ga), dtype=cp.uint32)
     padded[::2] = ga
-    assert gpu_to_int(engine.multiplier.mul_sharded(executor, padded[::2], ga)) == value * value
+    assert gpu_to_int(engine.multiplier.mul_sharded(executor, padded[::2], ga, 2 * len(ga))) == value * value
 
 
 def test_public_arithmetic_and_context_restore(devices, monkeypatch):
@@ -135,7 +144,7 @@ def test_nondefault_stream(executor):
         engine = GPUBigInt()
         a, b = (1 << 20_003) - 1, (1 << 19_999) + 7
         ga, gb = int_to_gpu(a), int_to_gpu(b)
-        assert gpu_to_int(engine.multiplier.mul_sharded(executor, ga, gb)) == a * b
+        assert gpu_to_int(engine.multiplier.mul_sharded(executor, ga, gb, len(ga) + len(gb))) == a * b
 
 
 def test_engines_are_stream_local():
@@ -192,7 +201,7 @@ def test_large_carry_chain_across_rank_boundary(executor):
     value = (1 << bits) - 1
     a = int_to_gpu(value)
     engine = GPUBigInt()
-    actual = engine.multiplier.mul_sharded(executor, a, a)
+    actual = engine.multiplier.mul_sharded(executor, a, a, 2 * len(a))
     expected = (1 << (2 * bits)) - (1 << (bits + 1)) + 1
     assert gpu_to_int(actual) == expected
     assert gpu_to_int(a) == value

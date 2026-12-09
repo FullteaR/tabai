@@ -1,133 +1,145 @@
 import cupy as cp
+import numpy as np
 
-from .runtime import BLOCK, blocks_for, launch
+from .runtime import BLOCK, launch
 
-_block_scan_kernel = cp.RawKernel(r'''
-extern "C" __global__
-void block_scan(int* states, int* block_out, int n)
+# Not separate launches for the limbs, the carry scan and the carries: the launches cost
+# more than the arithmetic up to about 1 Mbit.  Each block publishes its carry state in
+# `status` and looks back over the blocks before it.
+#
+# A state is 0 (no carry), 2 (carry) or 1 (passes an incoming carry on).
+CHAIN_PARAMS = '''
+    unsigned int* result, int n, int* ticket, volatile unsigned long long* status,
+    unsigned long long epoch, int* report'''
+
+CHAIN = f'#define BLOCK {BLOCK}\n' + r'''
+// Not blockIdx: CUDA does not promise to start earlier blocks first, and running blocks
+// that all wait for one that cannot start would never finish.
+__device__ __forceinline__ int take_block(int* ticket)
 {
-    extern __shared__ int sm[];
-    int* buf0 = sm;
-    int* buf1 = sm + blockDim.x;
-
-    int tid = threadIdx.x;
-    int idx = blockIdx.x * blockDim.x + tid;
-
-    buf0[tid] = (idx < n) ? states[idx] : 0;
+    __shared__ int block;
+    if (threadIdx.x == 0) {
+        block = atomicAdd(ticket, 1);
+        if (block == (int)gridDim.x - 1) atomicExch(ticket, 0);
+    }
     __syncthreads();
+    return block;
+}
 
+// The first `overlap` threads own no limb: they only compute what their neighbours need.
+__device__ __forceinline__ int limb_index(int block, int overlap)
+{
+    return block * (BLOCK - overlap) + (int)threadIdx.x - overlap;
+}
+
+__device__ __forceinline__ int carry_state(unsigned long long sum)
+{
+    return (sum > 0xFFFFFFFFULL) ? 2 : ((sum == 0xFFFFFFFFULL) ? 1 : 0);
+}
+
+__device__ __forceinline__ int incoming_state(
+    int block, int own, volatile unsigned long long* status, unsigned long long epoch)
+{
+    // Not published only once the incoming state is known: the blocks would run one
+    // after another.
+    status[block] = epoch << 2 | own;
+    int state = 1;
+    for (int i = block - 1; i >= 0 && state == 1; --i) {
+        unsigned long long s;
+        do s = status[i]; while (s >> 2 != epoch);
+        state = (int)(s & 3);
+    }
+    if (state == 1) state = 0;
+    // Not left at 1: after a long run of 1s every later block would walk all of it.
+    if (own == 1) status[block] = epoch << 2 | state;
+    return state;
+}
+
+__device__ __forceinline__ void resolve_carries(
+    int block, int overlap, unsigned int limb, int state, int is_sub,
+    unsigned int* result, int n, volatile unsigned long long* status,
+    unsigned long long epoch, int* report)
+{
+    __shared__ int buf0[BLOCK];
+    __shared__ int buf1[BLOCK];
+    __shared__ int incoming;
+    __shared__ int last;
+    int t = threadIdx.x;
+    int idx = limb_index(block, overlap);
     int* src = buf0;
     int* dst = buf1;
 
-    for (int step = 1; step < (int)blockDim.x; step <<= 1) {
-        if (tid >= step && src[tid] == 1) {
-            dst[tid] = src[tid - step];
-        } else {
-            dst[tid] = src[tid];
-        }
+    src[t] = t < overlap ? 1 : state;
+    __syncthreads();
+    for (int step = 1; step < BLOCK; step <<= 1) {
+        dst[t] = (t >= step && src[t] == 1) ? src[t - step] : src[t];
         __syncthreads();
         int* tmp = src; src = dst; dst = tmp;
     }
+    if (t == BLOCK - 1) incoming = incoming_state(block, src[t], status, epoch);
+    __syncthreads();
 
-    if (idx < n) states[idx] = src[tid];
+    int carry = t ? src[t - 1] : 1;
+    if (carry == 1) carry = incoming;
+    if (carry == 2) limb += is_sub ? 0xFFFFFFFFu : 1u;
+    bool owned = t >= overlap && idx < n;
+    if (owned) result[idx] = limb;
+    if (owned && idx == n - 1) report[2] = (src[t] == 1 ? incoming : src[t]) == 2;
 
-    if (block_out && tid == (int)blockDim.x - 1) {
-        int last_local = min((int)blockDim.x - 1, n - 1 - blockIdx.x * (int)blockDim.x);
-        block_out[blockIdx.x] = src[last_local];
-    }
-}
-''', 'block_scan')
-
-_propagate_kernel = cp.RawKernel(r'''
-extern "C" __global__
-void propagate(int* states, const int* block_sums, int n, int bs)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    int blk = idx / bs;
-    if (blk == 0) return;
-    if (states[idx] == 1) {
-        states[idx] = block_sums[blk - 1];
-    }
-}
-''', 'propagate')
-
-# The result's end is not left to a separate find_last_nonzero launch, which small
-# operands would notice.  Not the last block alone: it may hold little more than an
-# unused carry-out slot.
-_apply_carries_kernel = cp.RawKernel(r'''
-extern "C" __global__
-void apply_carries(unsigned int* result, const int* states, int n, int is_sub,
-                   int* last_out)
-{
-    __shared__ int block_last;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = is_sub ? n : n + 1;
-    if (idx < n) {
-        if (idx > 0 && states[idx - 1] == 2) {
-            if (is_sub == 0) result[idx] += 1u;
-            else result[idx] -= 1u;
-        }
-    } else if (idx < total) {
-        result[n] = (states[n - 1] == 2) ? 1u : 0u;
-    }
-
-    int from_end = (total - 1) / (int)blockDim.x - (int)blockIdx.x;
+    // Not left to a find_last_nonzero launch.  Not the last block alone: it may hold
+    // little more than an unused carry-out limb.  Not every block: most results end in
+    // these two, and the atomics would slow down all others.
+    int from_end = (int)gridDim.x - 1 - block;
     if (from_end > 1) return;
-    if (threadIdx.x == 0) block_last = -1;
+    if (t == 0) last = -1;
     __syncthreads();
-    if (idx < total && result[idx] != 0) atomicMax(&block_last, idx);
+    if (owned && limb != 0) atomicMax(&last, idx);
     __syncthreads();
-    if (threadIdx.x == 0) last_out[from_end] = block_last;
+    if (t == 0) {
+        report[from_end] = last;
+        if (gridDim.x == 1) report[1] = -1;
+    }
 }
-''', 'apply_carries')
+'''
 
 
-class CarryResolver:
+class CarryChain:
     def __init__(self, trimmer, capacity):
         self._trimmer = trimmer
-        self._no_block_states = cp.empty(1, dtype=cp.int32)
-        self._last_in_top_blocks = cp.empty(2, dtype=cp.int32)
-        self._states = cp.empty(0, dtype=cp.int32)
-        self._block_states = []
-        self.states(capacity)
+        self._ticket = cp.zeros(1, dtype=cp.int32)
+        self._status = cp.zeros(capacity // BLOCK + 1, dtype=cp.uint64)
+        self._report = cp.empty(3, dtype=cp.int32)
+        # Not a cleared status buffer per launch: entries of older epochs do not count.
+        self._epoch = 0
+        self._read_epoch = 0
+        self._read_report = None
 
-    def states(self, n):
-        if n > len(self._states):
-            # Not stored one by one: an out-of-memory error halfway would leave
-            # _states larger than its _block_states can serve.
-            states = cp.empty(n, dtype=cp.int32)
-            block_states = []
-            size = n
-            while size > BLOCK:
-                size = blocks_for(size)
-                block_states.append(cp.empty(size, dtype=cp.int32))
-            self._states, self._block_states = states, block_states
-        return self._states[:n]
+    def launch(self, kernel, result, *args, overlap=0):
+        n = len(result)
+        blocks = -(-n // (BLOCK - overlap))
+        if blocks > len(self._status):
+            self._status = cp.zeros(blocks, dtype=cp.uint64)
+        self._epoch += 1
+        launch(kernel, blocks * BLOCK, *args, result, n,
+               self._ticket, self._status, np.uint64(self._epoch), self._report)
+        return result
 
-    def _scan(self, states, n, level=0):
-        shared_mem = 2 * BLOCK * 4
-        if n <= BLOCK:
-            launch(_block_scan_kernel, n, states, self._no_block_states, n,
-                   shared_mem=shared_mem)
-            return
-        blocks = blocks_for(n)
-        block_states = self._block_states[level][:blocks]
-        launch(_block_scan_kernel, n, states, block_states, n, shared_mem=shared_mem)
-        self._scan(block_states, blocks, level + 1)
-        launch(_propagate_kernel, n, states, block_states, n, BLOCK)
+    # The methods below describe the result of the latest launch.
 
-    def resolve(self, result, states, is_sub):
-        n = len(states)
-        self._scan(states, n)
-        launch(_apply_carries_kernel, n if is_sub else n + 1,
-               result, states, n, int(is_sub), self._last_in_top_blocks)
+    def _latest_report(self):
+        if self._read_epoch != self._epoch:
+            self._read_report = self._report.get().tolist()
+            self._read_epoch = self._epoch
+        return self._read_report
 
-    def trim_resolved(self, result, resolved_limbs):
-        blocks = blocks_for(resolved_limbs)
-        last, second = self._last_in_top_blocks.get().tolist()
-        if last < 0 and blocks > 1:
-            last = second
-        if last < 0 and blocks > 2:
-            last = self._trimmer.last_nonzero(result[:(blocks - 2) * BLOCK])
-        return self._trimmer.cut(result, last)
+    def borrowed(self):
+        return bool(self._latest_report()[2])
+
+    def last_nonzero(self, result):
+        last = max(self._latest_report()[:2])
+        if last < 0 and len(result) > BLOCK:
+            last = self._trimmer.last_nonzero(result)
+        return last
+
+    def trim(self, result):
+        return self._trimmer.cut(result, self.last_nonzero(result))

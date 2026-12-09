@@ -19,7 +19,7 @@ void find_last_nonzero(const unsigned int* arr, int n, int* out)
     __syncthreads();
     if (idx < n && arr[idx] != 0) atomicMax(&block_last, idx);
     __syncthreads();
-    if (threadIdx.x == 0 && block_last >= 0) atomicMax(out, block_last);
+    if (threadIdx.x == 0 && block_last >= 0) atomicMax(out, block_last + 1);
 }
 ''', 'find_last_nonzero')
 
@@ -57,13 +57,14 @@ void compare_arrays(
 
 class Trimmer:
     def __init__(self):
-        self._last = cp.empty(1, dtype=cp.int32)
+        self._end = cp.empty(1, dtype=cp.int32)
 
     def last_nonzero(self, limbs):
         n = len(limbs)
-        self._last.fill(-1)
-        launch(_find_last_nonzero_kernel, n, limbs, n, self._last)
-        return int(self._last[0])
+        # Not -1 for "none": only a fill with 0 is a memset, others launch a kernel.
+        self._end.fill(0)
+        launch(_find_last_nonzero_kernel, n, limbs, n, self._end)
+        return int(self._end[0]) - 1
 
     def trim(self, limbs) -> tuple[cp.ndarray, bool]:
         # is_zero is not left to the caller: reading it back is a second GPU->CPU sync.

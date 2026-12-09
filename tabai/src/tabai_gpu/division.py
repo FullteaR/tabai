@@ -1,20 +1,22 @@
 import cupy as cp
 
+from .columns import Offset
 from .utils import gpu_to_int, int_to_gpu
 
 # Small dividends do not use the GPU: the Newton steps' launches take longer than a
 # host division including both transfers.
-_DIV_NEWTON_THRESHOLD_LIMBS = 2560
+_DIV_NEWTON_THRESHOLD_LIMBS = 1280
 
 # Not a one-limb seed: host division at this size is cheaper than the Newton steps it
 # replaces.
-_DIV_SEED_BITS = 16384
+_DIV_SEED_BITS = 8192
 
 
 class Divider:
-    def __init__(self, adder, multiplier, trimmer, comparator, reciprocal):
+    def __init__(self, adder, multiplier, chain, trimmer, comparator, reciprocal):
         self._adder = adder
         self._multiplier = multiplier
+        self._chain = chain
         self._trimmer = trimmer
         self._comparator = comparator
         self._reciprocal = reciprocal
@@ -33,34 +35,33 @@ class Divider:
         if a_bits == b_bits:
             if self._comparator.compare(a, b) < 0:
                 return int_to_gpu(0), a
-            return int_to_gpu(1), self._trimmer.trim(self._adder.sub(a, b))[0]
+            return int_to_gpu(1), self._adder.sub_trimmed(a, b)[0]
         return self._divmod_newton(a, b, b_bits)
 
     def _divmod_newton(self, a, b, b_bits):
-        mul, sub = self._multiplier.mul, self._adder.sub
+        mul = self._multiplier.mul
         # Not a correction loop after this estimate.  x is low by less than 4 and
         # a < 2^(p-32); the dropped limbs of a are worth less than 2^-32.  So
         # a/b - 2^-29 - 1 < q <= a/b: q is exact or 1 too low.
         p_limbs = len(a) + 1
         x = self._reciprocal.compute(b, b_bits, 32 * p_limbs)
         drop = max(0, len(b) - 2)
-        q, _ = self._trimmer.trim(mul(a[drop:], x)[p_limbs - drop:])
+        product = mul(a[drop:], x)
+        start = p_limbs - drop
+        q, _ = self._trimmer.cut(product[start:], self._chain.last_nonzero(product) - start)
 
         # Not a full-width subtraction: 0 <= a - q*b < 2b.
         n_r = len(b) + 1
-        r = sub(a[:n_r], mul(q, b)[:n_r])
-        if self._comparator.compare(r, b) >= 0:
-            r = sub(r, b)
-            q, _ = self._trimmer.trim(self._adder.add(q, self._one))
-        return q, self._trimmer.trim(r)[0]
+        r, _ = self._adder.sub_trimmed(a[:n_r], mul(q, b, n_r))
+        if len(r) >= len(b) and self._comparator.compare(r, b) >= 0:
+            r, _ = self._adder.sub_trimmed(r, b)
+            q, _ = self._adder.add_trimmed(q, self._one)
+        return q, r
 
 
 class NewtonReciprocal:
-    def __init__(self, adder, multiplier):
-        self._adder = adder
+    def __init__(self, multiplier):
         self._multiplier = multiplier
-        self._zero = int_to_gpu(0)
-        self._one = int_to_gpu(1)
 
     # Not the exact floor(2^p / b): that needs a verifying product and a GPU->CPU sync.
     # 0.5 <= 2^p/b - x < 4 is enough for the caller.  Proof, for a trimmed b of b_bits
@@ -78,8 +79,11 @@ class NewtonReciprocal:
     def compute(self, b, b_bits, p):
         e, *targets = self._exponents(b_bits, p)
         y = self._seed(b, b_bits, e)
+        if targets:
+            complement = cp.full(len(b) + 1, 0xFFFFFFFF, dtype=cp.uint32)
+            cp.invert(b, out=complement[:len(b)])
         for e_next in targets:
-            y = self._step(b, b_bits, y, e, e_next)
+            y = self._step(complement, b_bits, y, e, e_next)
             e = e_next
         return y
 
@@ -100,18 +104,21 @@ class NewtonReciprocal:
         b_top = gpu_to_int(b[k:]) + (1 if k else 0)
         return int_to_gpu((1 << (e - 32 * k)) // b_top - 1)
 
-    def _step(self, b, b_bits, y, e, e_next):
-        mul, add, sub = self._multiplier.mul, self._adder.add, self._adder.sub
+    def _step(self, complement, b_bits, y, e, e_next):
+        mul = self._multiplier.mul
         guard = 2
         q, q_next = e - b_bits, e_next - b_bits
         k = max(0, (b_bits - 1 - q_next - guard) // 32)
         bt_bits = b_bits - 32 * k
         width = (bt_bits + 3 + 31) // 32
         # Not 2^e - b*y at full width: the difference fits in the low limbs of -(b*y).
-        d = sub(self._zero, mul(b[k:], y)[:width])
+        # Not b*y and a negation, which would be another launch: -b = ~b + 1, also after
+        # dropping low limbs of b, so -(b*y) = ~b*y + y.
+        d = mul(complement[k:], y, width, Offset(y))
         j = max(0, (q + bt_bits - q_next - guard) // 32)
-        correction = mul(y, d[j:])[(2 * e - e_next) // 32 - j - k:]
-        lifted = cp.concatenate([cp.zeros((e_next - e) // 32, dtype=cp.uint32), y])
-        z = add(lifted, correction)[:q_next // 32 + 1]
-        # Not z itself: dropping limbs of b may have pushed it above 2^e_next / b.
-        return sub(z, self._one)
+        # Not z = y * 2^(e_next - e) + correction itself: dropping limbs of b may have
+        # pushed it above 2^e_next / b, hence the "- 1".
+        start = (2 * e - e_next) // 32 - j - k
+        z = mul(y, d[j:], start + q_next // 32 + 1,
+                Offset(y, shift=start + (e_next - e) // 32, minus_at=start))
+        return z[start:]

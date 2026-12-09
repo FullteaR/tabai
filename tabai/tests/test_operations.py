@@ -1,7 +1,10 @@
+import math
 import pytest
 import random
 import cupy as cp
 import numpy as np
+from tabai_gpu import multiplication
+from tabai_gpu.columns import Offset
 from tabai_gpu.core import GPUBigInt
 from tabai_gpu.division import NewtonReciprocal
 from tabai_gpu.utils import int_to_gpu, gpu_to_int
@@ -746,19 +749,6 @@ class TestMulEdgeCases:
         b = (1 << 100000) - 1   # ~3125 limbs
         assert gpu_to_int(calc.mul(int_to_gpu(a), int_to_gpu(b))) == a * b
 
-    def test_mul_schoolbook_fft_threshold(self, calc):
-        """Values straddling the schoolbook/FFT dispatch boundary (work=la*lb,
-        isqrt(threshold)=5120)."""
-        # 5120 limbs = 163840 bits, work = 5120^2 == threshold → schoolbook path
-        a_sb = (1 << 163840) - 1
-        b_sb = (1 << 163840) - 1
-        assert gpu_to_int(calc.mul(int_to_gpu(a_sb), int_to_gpu(b_sb))) == a_sb * b_sb
-
-        # 5121 limbs = 163872 bits, work = 5121^2 > threshold → FFT path
-        a_fft = (1 << 163872) - 1
-        b_fft = (1 << 163872) - 1
-        assert gpu_to_int(calc.mul(int_to_gpu(a_fft), int_to_gpu(b_fft))) == a_fft * b_fft
-
     def test_mul_commutativity(self, calc):
         """a * b == b * a for various sizes."""
         random.seed(9999)
@@ -959,7 +949,7 @@ class TestNewtonReciprocal:
     @pytest.mark.parametrize("seed_bits", [70, 200, 4096])
     def test_error_bound(self, calc, monkeypatch, seed_bits):
         monkeypatch.setattr("tabai_gpu.division._DIV_SEED_BITS", seed_bits)
-        reciprocal = NewtonReciprocal(calc.adder, calc.multiplier)
+        reciprocal = NewtonReciprocal(calc.multiplier)
         rng = random.Random(seed_bits)
         for n_b in [1, 2, 31, 32, 33, 63, 64, 65, 95, 96, 97, 1000, 1023, 1024, 1025, 5000]:
             top = 1 << (n_b - 1)
@@ -1002,6 +992,10 @@ class TestNewtonReciprocal:
         assert (gpu_to_int(q), gpu_to_int(r)) == divmod(a, b)
 
 
+_SQUARE = math.isqrt(multiplication._MUL_SCHOOLBOOK_MAX_WORK)
+_SHORT = multiplication._MUL_SCHOOLBOOK_MAX_SHORT
+
+
 class TestProductCarries:
     """Column sums -> limbs, including carries that ripple across scan blocks."""
 
@@ -1015,23 +1009,40 @@ class TestProductCarries:
         for a, b in pairs:
             ga = cp.asarray(np.frombuffer(a.to_bytes(4 * la, "little"), dtype=np.uint32))
             gb = cp.asarray(np.frombuffer(b.to_bytes(4 * lb, "little"), dtype=np.uint32))
-            for product in (calc.multiplier.schoolbook.mul(ga, gb), calc.multiplier.ntt.mul(ga, gb)):
+            for algorithm in (calc.multiplier.schoolbook, calc.multiplier.ntt):
+                product = algorithm.mul(ga, gb, la + lb)
                 assert len(product) == la + lb
                 assert gpu_to_int(product) == a * b
 
+    @pytest.mark.parametrize("algorithm", ["schoolbook", "ntt"])
+    @pytest.mark.parametrize("n_limbs", [1, 2, 3, 252, 253, 254, 256, 257, 506, 507, 759, 760, 1000])
+    def test_cut_product_with_offset(self, calc, algorithm, n_limbs):
+        mul = getattr(calc.multiplier, algorithm).mul
+        rng = random.Random(n_limbs)
+        ones = (1 << 32 * 300) - 1
+        for a, b, c in [(ones, ones, ones), (ones, 1, 1), (1, 1, ones - 1), (ones, ones, 0),
+                        tuple(rng.getrandbits(32 * 300) for _ in range(3))]:
+            for shift, minus_at in [(0, None), (0, 0), (7, 5), (300, 299), (n_limbs - 1, n_limbs - 1)]:
+                offset = Offset(int_to_gpu(c), shift, minus_at)
+                expected = a * b + (c << 32 * shift)
+                expected -= 0 if minus_at is None else 1 << 32 * minus_at
+                product = mul(int_to_gpu(a), int_to_gpu(b), n_limbs, offset)
+                assert len(product) == n_limbs
+                assert gpu_to_int(product) == expected % (1 << 32 * n_limbs)
+
     @pytest.mark.parametrize("la,lb,ntt", [
-        (6016, 6016, False), (6017, 6017, True),      # la*lb decides
-        (1024, 40_000, False), (40_000, 1024, False),  # the short operand decides
-        (1025, 40_000, True), (40_000, 1025, True),
+        (_SQUARE, _SQUARE, False), (_SQUARE + 1, _SQUARE + 1, True),  # la*lb decides
+        (_SHORT, 40_000, False), (40_000, _SHORT, False),             # the short operand decides
+        (_SHORT + 1, 40_000, True), (40_000, _SHORT + 1, True),
     ])
     def test_dispatch(self, calc, monkeypatch, la, lb, ntt):
         used = []
         for name in ("ntt", "schoolbook"):
             algorithm = getattr(calc.multiplier, name)
 
-            def spy(x, y, _name=name, _original=algorithm.mul):
+            def spy(*args, _name=name, _original=algorithm.mul):
                 used.append(_name)
-                return _original(x, y)
+                return _original(*args)
             monkeypatch.setattr(algorithm, "mul", spy)
         a, b = (1 << 32 * la) - 1, (1 << 32 * lb) - 1
         assert gpu_to_int(calc.mul(int_to_gpu(a), int_to_gpu(b))) == a * b
@@ -1043,18 +1054,15 @@ class TestProductCarries:
         n_cols = 2 * n_limbs - 1
         for value in [(1 << 64) - 1, (1 << 48) - 1, 0xFFFF, 0xFFFFFFFF]:
             columns = cp.full(n_cols, value, dtype=cp.uint64)
-            actual = gpu_to_int(calc.reducer.reduce16(columns, n_limbs))
+            actual = gpu_to_int(calc.reducer.reduce(columns, n_cols, n_limbs))
             expected = sum(value << (16 * i) for i in range(n_cols))
             assert actual == expected % (1 << (32 * n_limbs))
 
     def test_oversized_ntt_is_rejected(self, calc):
         class Huge:  # length only: the check must run before any allocation
             def __len__(self): return 1 << 29
-            def view(self, dtype): return range(1 << 30)
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(cp, "ascontiguousarray", lambda a: a)
-            with pytest.raises(ValueError, match="index range"):
-                calc.multiplier.ntt.mul(Huge(), Huge())
+        with pytest.raises(ValueError, match="index range"):
+            calc.multiplier.ntt.mul(Huge(), Huge(), 1)
 
 
 class TestTrim:
@@ -1078,9 +1086,11 @@ class TestTrim:
             if not 0 <= length < n:
                 continue
             small = (1 << 32 * length) - 1            # exactly `length` limbs
-            result, is_zero = calc.sub_trimmed(int_to_gpu(top + small), int_to_gpu(top))
-            assert gpu_to_int(result) == small
-            assert len(result) == max(1, length) and is_zero == (small == 0)
+            pair = int_to_gpu(top + small), int_to_gpu(top)
+            for a, b, expect_negative in [(*pair, False), (*pair[::-1], small > 0)]:
+                result, is_zero, negative = calc.difference_trimmed(a, b)
+                assert gpu_to_int(result) == small and negative == expect_negative
+                assert len(result) == max(1, length) and is_zero == (small == 0)
         ones = (1 << 32 * n) - 1
         for a, b in [(ones, 1), (ones, ones), (top, 1)]:
             for op, expected in [(calc.add_trimmed, a + b), (calc.mul_trimmed, a * b)]:
@@ -1115,11 +1125,32 @@ def test_engine_survives_out_of_memory(calc, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(cp, "empty", flaky)
             try:
-                engine.multiplier.ntt.mul(large, other)
+                engine.multiplier.ntt.mul(large, other, 25_000)
             except MemoryError:
                 pass
         a, b = (1 << 300_000) - 1, (1 << 299_999) + 5
-        assert gpu_to_int(engine.multiplier.ntt.mul(int_to_gpu(a), int_to_gpu(b))) == a * b
+        assert gpu_to_int(engine.multiplier.ntt.mul(int_to_gpu(a), int_to_gpu(b), 18_750)) == a * b
+
+
+def test_engine_survives_out_of_memory_in_carry_chain(monkeypatch):
+    engine = GPUBigInt(max_bits=1)
+    a = (1 << 100_000) - 1
+    ga = int_to_gpu(a)
+    with monkeypatch.context() as patch:
+        patch.setattr(cp, "zeros", lambda *args, **kwargs: (_ for _ in ()).throw(MemoryError))
+        with pytest.raises(MemoryError):
+            engine.add(ga, ga)
+    assert gpu_to_int(engine.add(ga, ga)) == 2 * a
+
+
+@pytest.mark.parametrize("n_limbs", [1, 255, 256, 257, 5000, 200_000])
+def test_carry_through_every_block(calc, n_limbs):
+    """Every block passes the carry on, so each one has to look back."""
+    ones, one = int_to_gpu((1 << 32 * n_limbs) - 1), int_to_gpu(1)
+    for _ in range(20):
+        power = calc.add(ones, one)
+        assert len(power) == n_limbs + 1 and int(power[-1]) == 1 and not power[:-1].any()
+        assert (calc.sub(power, one)[:-1] == 0xFFFFFFFF).all()
 
 
 def _rand_bits(n: int) -> int:

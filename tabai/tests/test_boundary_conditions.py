@@ -5,9 +5,10 @@ operator edge cases that straddle architectural switch points.
 Does NOT modify src.
 """
 
+import math
 import pytest
 import random
-from tabai_gpu import TabaiInt
+from tabai_gpu import TabaiInt, division, multiplication
 
 import sys
 sys.set_int_max_str_digits(0)
@@ -20,17 +21,15 @@ _U32 = 2**32
 _U64_MAX = 2**64 - 1
 _U64 = 2**64
 
-# Schoolbook/NTT mul dispatch threshold  (multiplication.py: _MUL_SCHOOLBOOK_MAX_WORK = 6016*6016).
-# Dispatch is on work = la*lb limb-pairs; isqrt(threshold) == 6016, so a square
-# 6016-limb operand pair is the last schoolbook-path size and 6017 the first NTT.
-_MUL_SCHOOLBOOK_L = 6016          # isqrt(_MUL_SCHOOLBOOK_MAX_WORK)
-_MUL_SCHOOLBOOK_BITS = _MUL_SCHOOLBOOK_L * 32   # 192512 bits — last schoolbook size
-_MUL_NTT_L = 6017                 # first NTT-path size (square)
-_MUL_NTT_BITS = _MUL_NTT_L * 32   # 192544 bits
+# Not copied from the library as numbers: these tests would silently miss the
+# switch points after the next tuning.
+_MUL_SCHOOLBOOK_L = math.isqrt(multiplication._MUL_SCHOOLBOOK_MAX_WORK)  # last schoolbook square
+_MUL_SCHOOLBOOK_BITS = _MUL_SCHOOLBOOK_L * 32
+_MUL_NTT_L = _MUL_SCHOOLBOOK_L + 1
+_MUL_NTT_BITS = _MUL_NTT_L * 32
 
-# Newton reciprocal threshold for divmod  (division.py: _DIV_NEWTON_THRESHOLD_LIMBS = 2560)
-_NEWTON_LIMBS = 2560
-_NEWTON_BITS = _NEWTON_LIMBS * 32  # 81920 bits
+_NEWTON_LIMBS = division._DIV_NEWTON_THRESHOLD_LIMBS
+_NEWTON_BITS = _NEWTON_LIMBS * 32
 
 # Pow sliding-window k thresholds (based on exponent bit_length)
 #   k=1 for bit_length <= 8,  k=2 for <= 24,  k=3 for <= 70, ...
@@ -144,25 +143,25 @@ class TestMulLimbBoundary:
 
 
 # =========================================================================
-# 4. Mul at schoolbook / NTT dispatch threshold (work = la*lb, isqrt = 6016)
+# 4. Mul at schoolbook / NTT dispatch threshold (work = la*lb)
 # =========================================================================
 
 class TestMulSchoolbookNttThreshold:
 
     def test_mul_at_schoolbook_threshold(self):
-        # work = 6016*6016 == threshold → schoolbook path (last eligible size).
+        # work == threshold → schoolbook path (last eligible size).
         a = (1 << _MUL_SCHOOLBOOK_BITS) - 1
         b = (1 << _MUL_SCHOOLBOOK_BITS) - 1
         assert (TabaiInt(a) * TabaiInt(b)).to_cpu() == a * b
 
     def test_mul_just_above_schoolbook_threshold(self):
-        # work = 6017*6017 > threshold → NTT path.
+        # work > threshold → NTT path.
         a = (1 << _MUL_NTT_BITS) - 1
         b = (1 << _MUL_NTT_BITS) - 1
         assert (TabaiInt(a) * TabaiInt(b)).to_cpu() == a * b
 
     def test_mul_mixed_operand_crosses_threshold(self):
-        # 6016 x 6017 limbs: work = 6016*6017 > threshold → NTT path.
+        # work = L*(L+1) > threshold → NTT path.
         a = (1 << _MUL_SCHOOLBOOK_BITS) - 1
         b = (1 << _MUL_NTT_BITS) - 1
         assert (TabaiInt(a) * TabaiInt(b)).to_cpu() == a * b
@@ -182,7 +181,7 @@ class TestMulSchoolbookNttThreshold:
 
     def test_mul_all_ones_stress(self):
         # All-0xFFFFFFFF limbs maximise every column sum (worst carry chains).
-        for nlimbs in [2048, 6016, 6017]:
+        for nlimbs in [_MUL_SCHOOLBOOK_L, _MUL_NTT_L, 6016, 6017]:
             a = (1 << (nlimbs * 32)) - 1
             assert (TabaiInt(a) * TabaiInt(a)).to_cpu() == a * a
 
@@ -190,6 +189,7 @@ class TestMulSchoolbookNttThreshold:
         (1, 1), (2, 2), (31, 31), (32, 32), (33, 33),
         (1, 33), (2, 2048), (2047, 2047), (2048, 2048), (2049, 2049),
         (33, 6016), (6016, 6017),
+        (_MUL_SCHOOLBOOK_L, _MUL_SCHOOLBOOK_L), (_MUL_SCHOOLBOOK_L, _MUL_NTT_L),
     ])
     def test_mul_random_limb_counts(self, la, lb):
         rng = random.Random(1000 * la + lb)
