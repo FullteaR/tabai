@@ -3,12 +3,8 @@ import cupy as cp
 BLOCK = 256
 
 
-def blocks_for(n):
-    return (n + BLOCK - 1) // BLOCK
-
-
-def launch(kernel, n, *args, shared_mem=0):
-    kernel((blocks_for(n),), (BLOCK,), args, shared_mem=shared_mem)
+def launch(kernel, n, *args):
+    kernel(((n + BLOCK - 1) // BLOCK,), (BLOCK,), args)
 
 
 class Scratch:

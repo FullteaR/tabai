@@ -206,7 +206,7 @@ def test_gl_mulmod_kernel(calc):
 
 # ---- 4. forward/inverse round-trip ----------------------------------------
 # forward (DIF, nat->bitrev) then inverse (DIT, bitrev->nat) is identity * n;
-# scaling by inv_n via the pointwise kernel must recover the input exactly.
+# multiplying by one and scaling by inv_n must recover the input exactly.
 @requires_ntt
 @pytest.mark.parametrize("logn", range(0, 13))
 def test_forward_inverse_roundtrip(calc, logn):
@@ -214,10 +214,7 @@ def test_forward_inverse_roundtrip(calc, logn):
     rng = random.Random(100 + logn)
     data = np.array([rng.randrange(P) for _ in range(n)], dtype=np.uint64)
     buf = cp.asarray(data)
-    calc.ntt.forward(buf, n)
-    calc.ntt.inverse(buf, n)
-    ones = cp.ones(n, dtype=cp.uint64)
-    calc.ntt.pointwise_scale(buf, ones, pow(n, -1, P), n)
+    calc.ntt.multiply(buf, cp.ones(n, dtype=cp.uint64), pow(n, -1, P), n)
     assert np.array_equal(cp.asnumpy(buf), data)
 
 
@@ -237,21 +234,27 @@ def test_forward_matches_reference(calc, n):
 
 
 @requires_ntt
-@pytest.mark.parametrize("n", [256, 512, 1024, 2048, 8192, 1 << 16, 1 << 17])
-def test_inverse_matches_reference_on_arbitrary_input(calc, n):
+@pytest.mark.parametrize("square", [False, True])
+@pytest.mark.parametrize("n", [1, 2, 256, 512, 1024, 2048, 8192, 1 << 16, 1 << 17])
+def test_multiply_matches_reference_on_arbitrary_input(calc, n, square):
     # Check the inverse independently: matching forward/inverse indexing bugs
     # can cancel in a round-trip. Include canonical modular boundary values.
     rng = random.Random(871 + n)
     edge = [0, 1, P - 1, P - 2, (1 << 32) - 1, 1 << 32, 1 << 63]
-    data = edge + [rng.randrange(P) for _ in range(n - len(edge))]
+    data = (edge + [rng.randrange(P) for _ in range(n)])[:n]
+    factors = ([rng.randrange(P) for _ in range(n)] + edge)[-n:]
+    scale = rng.randrange(P)
     # Guard an offset view to catch writes outside this transform's interval.
     guard = cp.full(n + 4, 123, dtype=cp.uint64)
     buf = guard[2:n + 2]
     buf[:] = cp.asarray(np.array(data, dtype=np.uint64))
-    calc.ntt.inverse(buf, n)
-    root = pow(pow(PRIMITIVE_ROOT, (P - 1) // n, P), P - 2, P)
+    b = None if square else cp.asarray(np.array(factors, dtype=np.uint64))
+    calc.ntt.multiply(buf, b, scale, n)
+    root = pow(PRIMITIVE_ROOT, (P - 1) // n, P)
     expected = data.copy()
-    ref_ntt_dit_inv(expected, [pow(root, k, P) for k in range(n // 2)])
+    ref_ntt_dif(expected, [pow(root, k, P) for k in range(n // 2)])
+    expected = [x * (x if square else f) * scale % P for x, f in zip(expected, factors)]
+    ref_ntt_dit_inv(expected, [pow(root, -k, P) for k in range(n // 2)])
     assert cp.asnumpy(buf).tolist() == expected
     assert cp.asnumpy(guard[:2]).tolist() == [123, 123]
     assert cp.asnumpy(guard[-2:]).tolist() == [123, 123]
@@ -263,7 +266,7 @@ def test_column_pass_width_does_not_change_result(calc, monkeypatch, stages):
     # Every way of grouping the wide stages into passes is the same transform.
     n = 1 << 18
     data = np.random.default_rng(stages).integers(0, P, size=n, dtype=np.uint64)
-    for transform in (calc.ntt.forward, calc.ntt.inverse):
+    for transform in (calc.ntt.forward, lambda a, n: calc.ntt.multiply(a, None, 1, n)):
         expected = cp.asarray(data)
         transform(expected, n)
         with monkeypatch.context() as patch:
@@ -273,9 +276,23 @@ def test_column_pass_width_does_not_change_result(calc, monkeypatch, stages):
         assert np.array_equal(cp.asnumpy(actual), cp.asnumpy(expected))
 
 
+@requires_ntt
+@pytest.mark.parametrize("n", [4, 1024, 4096, 1 << 18])
+def test_source_is_zero_padded(calc, n):
+    for n_limbs in {1, n // 4, n // 2}:
+        limbs = cp.asarray(np.random.default_rng(n_limbs).integers(
+            0, 1 << 32, size=n_limbs, dtype=np.uint32))
+        expected = cp.zeros(n, dtype=cp.uint64)
+        expected[:2 * n_limbs] = limbs.view(cp.uint16)
+        calc.ntt.forward(expected, n)
+        actual = cp.full(n, 12345, dtype=cp.uint64)
+        calc.ntt.forward(actual, n, limbs)
+        assert np.array_equal(cp.asnumpy(actual), cp.asnumpy(expected))
+
+
 def _mul_via_ntt(calc, a: int, b: int) -> int:
     ga, gb = int_to_gpu(a), int_to_gpu(b)
-    return gpu_to_int(calc.multiplier.ntt.mul(ga, gb))
+    return gpu_to_int(calc.multiplier.ntt.mul(ga, gb, len(ga) + len(gb)))
 
 
 @requires_ntt
@@ -313,7 +330,7 @@ def test_mul_ntt_square_path(calc):
     a = rng.getrandbits(500000) | 1
     ga = int_to_gpu(a)
     # squaring path: same array object triggers is_square
-    assert gpu_to_int(calc.multiplier.ntt.mul(ga, ga)) == a * a
+    assert gpu_to_int(calc.multiplier.ntt.mul(ga, ga, 2 * len(ga))) == a * a
 
 
 @requires_ntt

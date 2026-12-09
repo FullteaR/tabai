@@ -565,10 +565,10 @@ def test_pow_products_stay_tight(base, monkeypatch):
     widest = 0
     original = Multiplier.mul
 
-    def spy(self, x, y):
+    def spy(self, x, y, *args):
         nonlocal widest
         widest = max(widest, len(x), len(y))
-        return original(self, x, y)
+        return original(self, x, y, *args)
 
     monkeypatch.setattr(Multiplier, "mul", spy)
     for exponent in [2, 5, 31, 32, 33, 255, 256, 1000, 1023]:

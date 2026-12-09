@@ -45,14 +45,16 @@ def sliding_window(mul, base, exp):
 
 
 class Exponentiator:
-    def __init__(self, multiplier, trimmer):
+    def __init__(self, multiplier, chain):
         self._multiplier = multiplier
-        self._trimmer = trimmer
+        self._chain = chain
 
     def pow_trimmed(self, base, exp):
         top = gpu_to_int(base[-2:])
         if len(base) == 1 and top <= 1:
             return base, top == 0
+        if exp == 1:
+            return base, False
         log2_base = self._log2_upper_bound(len(base), top)
 
         # Not the full len(x) + len(y) limbs: the unused top limbs double with every
@@ -62,10 +64,11 @@ class Exponentiator:
             (x_limbs, x_exp), (y_limbs, y_exp) = x, y
             e = x_exp + y_exp
             max_bits = e * log2_base >> _LOG2_FRACTION_BITS
-            return self._multiplier.mul(x_limbs, y_limbs)[:max_bits // 32 + 1], e
+            n_limbs = min(len(x_limbs) + len(y_limbs), max_bits // 32 + 1)
+            return self._multiplier.mul(x_limbs, y_limbs, n_limbs), e
 
         power, _ = sliding_window(mul, (base, 1), exp)
-        return self._trimmer.trim(power)
+        return self._chain.trim(power)
 
     @staticmethod
     def _log2_upper_bound(n_limbs, top):

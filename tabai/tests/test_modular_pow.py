@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from tabai_gpu import TabaiInt
+from tabai_gpu import TabaiInt, modular
 from tabai_gpu.core import GPUBigInt
 from tabai_gpu.modular import BarrettResidues
 from tabai_gpu.utils import gpu_to_int, int_to_gpu
@@ -63,7 +63,10 @@ def test_residue_bound(on_gpu, n_limbs, top_limb):
                 assert z << 29 < m * (2**29 + 1)
 
 
-@pytest.mark.parametrize("bits", [10_240, 10_241, 32_768, 1 << 18, 250_001])
+_HOST_BITS = 32 * modular._MODPOW_HOST_MAX_LIMBS
+
+
+@pytest.mark.parametrize("bits", [_HOST_BITS, _HOST_BITS + 1, 32_768, 65_536, 1 << 18, 250_001])
 def test_default_thresholds(bits):
     rng = random.Random(bits)
     for m in (rng.getrandbits(bits) | 1 << (bits - 1), (1 << bits) - 1):

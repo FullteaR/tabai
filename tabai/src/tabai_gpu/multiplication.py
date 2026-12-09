@@ -2,8 +2,10 @@ from contextvars import ContextVar
 
 import cupy as cp
 
+from .carry import CHAIN, CHAIN_PARAMS
+from .columns import LIMB_SUMS, OFFSET_PARAMS, offset_args
 from .goldilocks import P
-from .runtime import Scratch, launch
+from .runtime import Scratch
 
 # Not a module global: scopes in other threads or async tasks must not see it.
 _sharded_convolver = ContextVar("tabai_sharded_convolver", default=None)
@@ -11,44 +13,62 @@ _sharded_convolver = ContextVar("tabai_sharded_convolver", default=None)
 # Not one limit on la*lb: the NTT's cost follows la+lb, so a long operand makes it lose
 # however short the other one is.
 # Not measured at run time: a sweep takes far longer than the products it would speed up.
-_MUL_SCHOOLBOOK_MAX_WORK = 6016 * 6016
-_MUL_SCHOOLBOOK_MAX_SHORT = 1024
+_MUL_SCHOOLBOOK_MAX_WORK = 1664 * 1664
+_MUL_SCHOOLBOOK_MAX_SHORT = 1280
 
-_schoolbook_mul_kernel = cp.RawKernel(r'''
+# A limb needs its own column and the three below it.  Not recomputed at each block
+# boundary in a second round: that would double the time of every block.
+_OVERLAP = 3
+
+_schoolbook_mul_kernel = cp.RawKernel(CHAIN + LIMB_SUMS + f'#define OVERLAP {_OVERLAP}\n' + r'''
 extern "C" __global__
 void schoolbook_mul(
     const unsigned int* __restrict__ a, int la,
-    const unsigned int* __restrict__ b, int lb,
-    unsigned long long* __restrict__ out, int n_cols)
+    const unsigned int* __restrict__ b, int lb,''' + OFFSET_PARAMS + CHAIN_PARAMS + r''')
 {
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n_cols) return;
-    int i_lo = max(0, col - (lb - 1));
-    int i_hi = min(col, la - 1);
-    unsigned long long lo = 0ULL;
-    unsigned int hi = 0u;
-    for (int i = i_lo; i <= i_hi; ++i) {
-        unsigned long long p = (unsigned long long)a[i] * b[col - i];
-        lo += p;
-        hi += (lo < p);
+    __shared__ unsigned long long lo[BLOCK];
+    __shared__ unsigned int hi[BLOCK];
+    int t = threadIdx.x;
+    int block = take_block(ticket);
+    int j = limb_index(block, OVERLAP);
+    unsigned long long sum = 0ULL;
+    unsigned int carries = 0u;
+    if (j < n) {
+        int i_hi = min(j, la - 1);
+        for (int i = max(0, j - (lb - 1)); i <= i_hi; ++i) {
+            unsigned long long p = (unsigned long long)a[i] * b[j - i];
+            sum += p;
+            carries += (sum < p);
+        }
     }
-    out[col] = lo;
-    out[(size_t)n_cols + col] = hi;
+    lo[t] = sum;
+    hi[t] = carries;
+    __syncthreads();
+
+    unsigned long long s = 0ULL;
+    if (t >= OVERLAP && j < n) {
+        unsigned long long u = (lo[t] & 0xFFFFFFFFULL) + (lo[t - 1] >> 32) + hi[t - 2]
+            + offset_limb(addend, len_addend, shift, minus_at, j);
+        unsigned long long u_below = j == 0 ? 0ULL
+            : (lo[t - 1] & 0xFFFFFFFFULL) + (lo[t - 2] >> 32) + hi[t - 3]
+            + offset_limb(addend, len_addend, shift, minus_at, j - 1);
+        s = join_limb_sums(u, u_below);
+    }
+    resolve_carries(block, OVERLAP, (unsigned int)s, carry_state(s), 0,
+                    result, n, status, epoch, report);
 }
 ''', 'schoolbook_mul')
 
 
+# Every mul below returns (a * b + offset) mod 2^(32 n_limbs).
 class SchoolbookMultiplier:
-    def __init__(self, reducer, columns):
-        self._reducer = reducer
-        self._columns = columns
+    def __init__(self, chain):
+        self._chain = chain
 
-    def mul(self, a, b):
-        n_limbs = len(a) + len(b)
-        n_cols = n_limbs - 1
-        columns = self._columns.get(2 * n_cols)
-        launch(_schoolbook_mul_kernel, n_cols, a, len(a), b, len(b), columns, n_cols)
-        return self._reducer.reduce32(columns, n_limbs)
+    def mul(self, a, b, n_limbs, offset=None):
+        return self._chain.launch(
+            _schoolbook_mul_kernel, cp.empty(n_limbs, dtype=cp.uint32),
+            a, len(a), b, len(b), *offset_args(offset, a, n_limbs), overlap=_OVERLAP)
 
 
 class NTTMultiplier:
@@ -58,19 +78,16 @@ class NTTMultiplier:
         self._a = Scratch()
         self._b = Scratch()
 
-    def mul(self, a, b):
-        n_limbs = len(a) + len(b)
-        n = self._transform_length(n_limbs)
-        fa = self._transform(self._a, a, n)
-        fb = fa if a is b else self._transform(self._b, b, n)
-        return self._mul_transforms(fa, fb, n, n_limbs)
+    def mul(self, a, b, n_limbs, offset=None):
+        n = self._transform_length(len(a) + len(b))
+        fb = None if a is b else self._transform(self._b, b, n)
+        return self._mul_transformed(a, fb, n, n_limbs, offset)
 
-    def by_fixed(self, b, len_a):
-        n_limbs = len_a + len(b)
-        n = self._transform_length(n_limbs)
+    def by_fixed(self, b, len_a, n_limbs):
+        n = self._transform_length(len_a + len(b))
         # Not the shared self._b: products in between would overwrite it.
         fb = self._transform(Scratch(), b, n)
-        return lambda a: self._mul_transforms(self._transform(self._a, a, n), fb, n, n_limbs)
+        return lambda a, offset=None: self._mul_transformed(a, fb, n, n_limbs, offset)
 
     @staticmethod
     def _transform_length(n_limbs):
@@ -81,41 +98,40 @@ class NTTMultiplier:
             raise ValueError("operand size exceeds the current CUDA kernel index range")
         return n
 
-    def _mul_transforms(self, fa, fb, n, n_limbs):
-        self._ntt.pointwise_scale(fa, fb, pow(n, -1, P), n)
-        self._ntt.inverse(fa, n)
-        return self._reducer.reduce16(fa, n_limbs)
-
     def _transform(self, scratch, limbs, n):
-        chunks = cp.ascontiguousarray(limbs).view(cp.uint16)
-        padded = scratch.get(n)
-        padded[:len(chunks)] = chunks
-        padded[len(chunks):] = 0
-        self._ntt.forward(padded, n)
-        return padded
+        transformed = scratch.get(n)
+        self._ntt.forward(transformed, n, limbs)
+        return transformed
+
+    def _mul_transformed(self, a, fb, n, n_limbs, offset):
+        columns = self._a.get(n)
+        self._ntt.multiply(columns, fb, pow(n, -1, P), n, a)
+        return self._reducer.reduce(columns, n, n_limbs, offset)
 
 
 class Multiplier:
-    def __init__(self, schoolbook, ntt, reducer, columns):
+    def __init__(self, schoolbook, ntt, reducer):
         self.schoolbook = schoolbook
         self.ntt = ntt
         self._reducer = reducer
-        self._columns = columns
+        self._sharded_columns = Scratch()
 
-    def mul(self, a, b):
+    def mul(self, a, b, n_limbs=None, offset=None):
+        if n_limbs is None:
+            n_limbs = len(a) + len(b)
         if self._is_schoolbook(len(a), len(b)):
-            return self.schoolbook.mul(a, b)
+            return self.schoolbook.mul(a, b, n_limbs, offset)
         convolver = self._convolver_for(len(a), len(b))
         if convolver is not None:
-            return self.mul_sharded(convolver, a, b)
-        return self.ntt.mul(a, b)
+            return self.mul_sharded(convolver, a, b, n_limbs, offset)
+        return self.ntt.mul(a, b, n_limbs, offset)
 
     # Not mul(a, b) every time: it would transform the same b again for each product.
-    def by_fixed(self, b, len_a):
+    def by_fixed(self, b, len_a, n_limbs):
         if (self._is_schoolbook(len_a, len(b))
                 or self._convolver_for(len_a, len(b)) is not None):
-            return lambda a: self.mul(a, b)
-        return self.ntt.by_fixed(b, len_a)
+            return lambda a, offset=None: self.mul(a, b, n_limbs, offset)
+        return self.ntt.by_fixed(b, len_a, n_limbs)
 
     @staticmethod
     def _is_schoolbook(la, lb):
@@ -128,9 +144,6 @@ class Multiplier:
             return convolver
         return None
 
-    def mul_sharded(self, convolver, a, b):
-        columns = convolver.convolve(a, b, self._columns)
-        return self._reducer.reduce16(columns, len(a) + len(b))
-
-    def mul_trimmed(self, a, b):
-        return self._reducer.trim_reduced(self.mul(a, b))
+    def mul_sharded(self, convolver, a, b, n_limbs, offset=None):
+        columns = convolver.convolve(a, b, self._sharded_columns)
+        return self._reducer.reduce(columns, len(columns), n_limbs, offset)

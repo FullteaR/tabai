@@ -137,14 +137,15 @@ All options and output formats are documented in [docs/benchmarks.md](docs/bench
 
 Magnitudes are stored on the GPU as little-endian `uint32` limb arrays; the sign is tracked in Python.
 
-- **Add / subtract** — parallel prefix scan propagates carries and borrows.
+- **Add / subtract** — a single kernel launch: each block of limbs resolves its own carries in parallel and takes the
+  incoming carry from the blocks before it. Products resolve their carries the same way.
 - **Multiply** — schoolbook kernel for small operands, otherwise an NTT over the Goldilocks prime
   `p = 2^64 − 2^32 + 1`. All arithmetic is modular, so there is no floating-point rounding.
 - **Divide / modulo** — Newton–Raphson reciprocal, then at most one +1 quotient correction. Small dividends are
   divided on the CPU.
 - **Power** — sliding-window exponentiation driven from the CPU, with GPU multiplies and squarings.
 - **Modular power** — the same exponentiation with Barrett reduction. The reciprocal of the modulus is computed
-  once, and no step waits for the GPU. Moduli up to 10,240 bits are handled on the CPU.
+  once, and no step waits for the GPU. Moduli up to 5,120 bits are handled on the CPU.
 
 `repr()` shows values above 2048 bits as their first and last hex digits plus the bit length.
 

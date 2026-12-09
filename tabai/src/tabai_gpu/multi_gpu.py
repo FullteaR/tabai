@@ -160,14 +160,15 @@ class _ShardedConvolver:
             for rank in self.ranks:
                 with rank.active():
                     rank.ensure(size)
-            self._load_and_transform(a_ch, "a", n, size)
+            self._distribute(a_ch, "a", n, size)
             if not is_square:
-                self._load_and_transform(b_ch, "b", n, size)
+                self._distribute(b_ch, "b", n, size)
             inv_n = pow(n, -1, P)
             for rank in self.ranks:
                 with rank.active():
-                    rank.ntt.pointwise_scale(
-                        rank.a, rank.a if is_square else rank.b, inv_n, size)
+                    if not is_square:
+                        rank.ntt.forward(rank.b, size)
+                    rank.ntt.multiply(rank.a, None if is_square else rank.b, inv_n, size)
             invert = self._invert_two if len(self.ranks) == 2 else self._invert_any
             result = invert(columns, n_conv, n, size, caller_stream)
             self.multiplications += 1
@@ -178,16 +179,17 @@ class _ShardedConvolver:
             caller_stream.synchronize()
             raise
 
-    def _load_and_transform(self, source, name, n, size):
+    # Leaves every rank with its own part, for a transform of length size.
+    def _distribute(self, source, name, n, size):
         if len(self.ranks) == 2 and len(source) <= size:
-            self._load_and_transform_lower_half(source, name, size)
+            self._distribute_lower_half(source, name, size)
         else:
             self._scatter(source, name, size)
-            self._forward(name, n, size)
+            self._forward_cross_stages(name, n, size)
 
     # Not a scatter and a cross stage: the upper half of the input is zero, so the
     # exchange would move uint64 padding instead of the uint16 operand.
-    def _load_and_transform_lower_half(self, source, name, size):
+    def _distribute_lower_half(self, source, name, size):
         for i, rank in enumerate(self.ranks):
             with rank.active():
                 target = getattr(rank, name)[:size]
@@ -195,7 +197,6 @@ class _ShardedConvolver:
                 if i:
                     w = rank.twiddles(size, size, 0, inverse=False)
                     rank.ntt.pointwise_scale(target, w, 1, size)
-                rank.ntt.forward(target, size)
 
     def _scatter(self, source, name, size):
         for i, rank in enumerate(self.ranks):
@@ -210,26 +211,17 @@ class _ShardedConvolver:
             target[:count] = staging
         target[count:] = 0
 
-    def _forward(self, name, n, size):
+    def _forward_cross_stages(self, name, n, size):
         half = n // 2
         while half >= size:
             self._cross_stage(name, size, half, inverse=False)
             half //= 2
-        for rank in self.ranks:
-            with rank.active():
-                rank.ntt.forward(getattr(rank, name), size)
 
-    def _inverse(self, name, n, size):
-        self._inverse_local(name, size)
+    def _inverse_cross_stages(self, name, n, size):
         half = size
         while half < n:
             self._cross_stage(name, size, half, inverse=True)
             half *= 2
-
-    def _inverse_local(self, name, size):
-        for rank in self.ranks:
-            with rank.active():
-                rank.ntt.inverse(getattr(rank, name), size)
 
     def _cross_stage(self, name, size, half, inverse):
         distance = half // size
@@ -250,7 +242,6 @@ class _ShardedConvolver:
                        getattr(rank, name), rank.exchange, w, size, int(upper), int(inverse))
 
     def _invert_two(self, columns, n_conv, n, size, caller_stream):
-        self._inverse_local("a", size)
         self.synchronize()
         lower, upper = self.ranks
         with lower.active():
@@ -265,7 +256,7 @@ class _ShardedConvolver:
         return result
 
     def _invert_any(self, columns, n_conv, n, size, caller_stream):
-        self._inverse("a", n, size)
+        self._inverse_cross_stages("a", n, size)
         self.synchronize()
         result = columns.get(n_conv)
         for i, rank in enumerate(self.ranks):

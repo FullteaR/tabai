@@ -28,41 +28,61 @@ void gl_fill_powers(unsigned long long* w, unsigned long long base, int m)
 }
 ''', 'gl_fill_powers')
 
+# Operands are not copied into the coefficient buffer first: the first pass reads their
+# 16-bit chunks itself and fills up with zeros.
+_LOAD = r'''
+__device__ __forceinline__ unsigned long long load(
+    const unsigned long long* a, const unsigned short* chunks, int n_chunks, size_t i)
+{
+    if (n_chunks < 0) return a[i];
+    return i < (size_t)n_chunks ? chunks[i] : 0ULL;
+}
+'''
+
+_FORWARD_ONLY, _TIMES_B, _SQUARED = range(3)
+
 # Not one self-sorting transform: DIF forward and DIT inverse cancel each other's
 # bit-reversed order, so no reordering pass is needed.
-_ntt_tile_kernel = cp.RawKernel(PREAMBLE + r'''
+# Not three launches for the last forward stages, the products and the first inverse
+# stages: all of them work on the same 1024 coefficients.
+_ntt_tile_kernel = cp.RawKernel(PREAMBLE + _LOAD + r'''
 extern "C" __global__
-void ntt_tile(unsigned long long* a, const unsigned long long* tw,
-              int tile, int inverse)
+void ntt_tile(unsigned long long* a, const unsigned short* chunks, int n_chunks,
+              const unsigned long long* tw, const unsigned long long* tw_inverse,
+              int tile, int mode, const unsigned long long* b, unsigned long long scale)
 {
     extern __shared__ unsigned long long values[];
     int t = threadIdx.x;
+    int stride = blockDim.x;
     size_t base = (size_t)blockIdx.x * tile;
-    values[t] = a[base + t];
-    values[t + tile / 2] = a[base + t + tile / 2];
+    for (int x = t; x < tile; x += stride) values[x] = load(a, chunks, n_chunks, base + x);
     __syncthreads();
-    if (inverse) {
+    for (int half = tile / 2; half; half >>= 1) {
+        int j = t & (half - 1);
+        int i = 2 * (t - j) + j;
+        unsigned long long u = values[i], v = values[i + half];
+        values[i] = gl_addmod(u, v);
+        values[i + half] = gl_mulmod(gl_submod(u, v), tw[j * (tile / (2 * half))]);
+        __syncthreads();
+    }
+    if (mode) {
+        for (int x = t; x < tile; x += stride) {
+            unsigned long long factor = mode == 1 ? b[base + x] : values[x];
+            values[x] = gl_mulmod(gl_mulmod(values[x], factor), scale);
+        }
+        __syncthreads();
         for (int half = 1; half < tile; half <<= 1) {
             int j = t & (half - 1);
             int i = 2 * (t - j) + j;
             unsigned long long u = values[i];
-            unsigned long long v = gl_mulmod(values[i + half], tw[j * (tile / (2 * half))]);
+            unsigned long long v = gl_mulmod(values[i + half],
+                                             tw_inverse[j * (tile / (2 * half))]);
             values[i] = gl_addmod(u, v);
             values[i + half] = gl_submod(u, v);
             __syncthreads();
         }
-    } else {
-        for (int half = tile / 2; half; half >>= 1) {
-            int j = t & (half - 1);
-            int i = 2 * (t - j) + j;
-            unsigned long long u = values[i], v = values[i + half];
-            values[i] = gl_addmod(u, v);
-            values[i + half] = gl_mulmod(gl_submod(u, v), tw[j * (tile / (2 * half))]);
-            __syncthreads();
-        }
     }
-    a[base + t] = values[t];
-    a[base + t + tile / 2] = values[t + tile / 2];
+    for (int x = t; x < tile; x += stride) a[base + x] = values[x];
 }
 ''', 'ntt_tile')
 
@@ -72,7 +92,7 @@ void ntt_tile(unsigned long long* a, const unsigned long long* tw,
 # The second factor does not depend on the row bits still to be processed, so it moves
 # out of the butterflies.  Over all r stages it collects into
 # w_{2^(log_s+r)}^(c * bitreverse(row)): one multiplication per coefficient.
-_ntt_columns_kernel = cp.RawKernel(PREAMBLE + r'''
+_ntt_columns_kernel = cp.RawKernel(PREAMBLE + _LOAD + r'''
 __device__ __forceinline__ unsigned long long twist(
     unsigned long long v, const unsigned long long* tw, size_t column, int row,
     int r, int shift, int split)
@@ -84,7 +104,8 @@ __device__ __forceinline__ unsigned long long twist(
     return gl_mulmod(v, gl_mulmod(lo[e & (((size_t)1 << split) - 1)], hi[e >> split]));
 }
 extern "C" __global__
-void ntt_columns(unsigned long long* a, const unsigned long long* tw,
+void ntt_columns(unsigned long long* a, const unsigned short* chunks, int n_chunks,
+                 const unsigned long long* tw,
                  int log_n, int log_s, int r, int split, int inverse)
 {
     extern __shared__ unsigned long long values[];
@@ -97,7 +118,7 @@ void ntt_columns(unsigned long long* a, const unsigned long long* tw,
 
     for (int x = t; x < 1024; x += 512) {
         int row = x >> log_c, c = x & ((1 << log_c) - 1);
-        unsigned long long v = a[base + ((size_t)row << log_s) + c];
+        unsigned long long v = load(a, chunks, n_chunks, base + ((size_t)row << log_s) + c);
         values[x] = inverse ? twist(v, tw, first + c, row, r, shift, split) : v;
     }
     __syncthreads();
@@ -143,26 +164,42 @@ class NTT:
     def __init__(self):
         self._tables = {}
 
-    def forward(self, a, n):
-        if n < 2:
-            return
-        table, _ = self._get_tables(n)
-        for log_s, r in reversed(self._column_passes(n)):
-            self._run_columns(a, n, table, log_s, r, 0)
-        self._run_tile(a, n, table, 0)
+    # Both methods transform `source` (limbs or 16-bit chunks, zero-padded) into `a`, or
+    # `a` itself without a source.
+    def forward(self, a, n, source=None):
+        self._run(a, n, source, _FORWARD_ONLY, a, 0)
 
-    # 1/n is not applied here: pointwise_scale does it without another pass.
-    def inverse(self, a, n):
-        if n < 2:
-            return
-        _, table = self._get_tables(n)
-        self._run_tile(a, n, table, 1)
-        for log_s, r in self._column_passes(n):
-            self._run_columns(a, n, table, log_s, r, 1)
+    # a becomes inverse(forward(a) * b * scale); b is already transformed, or None for a
+    # square.  1/n is not applied otherwise: the caller's scale does it for free.
+    def multiply(self, a, b, scale, n, source=None):
+        if b is None:
+            self._run(a, n, source, _SQUARED, a, scale)
+        else:
+            self._run(a, n, source, _TIMES_B, b, scale)
+
+    def _run(self, a, n, source, mode, b, scale):
+        table, inverse_table = self._get_tables(n)
+        passes = self._column_passes(n)
+        for log_s, r in reversed(passes):
+            self._run_columns(a, source, n, table, log_s, r, 0)
+            source = None
+        tile = min(n, _TILE)
+        _ntt_tile_kernel((n // tile,), (max(1, tile // 2),),
+                         (a, *self._chunks(a, source), table, inverse_table,
+                          tile, mode, b, np.uint64(scale)),
+                         shared_mem=tile * 8)
+        if mode != _FORWARD_ONLY:
+            for log_s, r in passes:
+                self._run_columns(a, None, n, inverse_table, log_s, r, 1)
 
     @staticmethod
     def pointwise_scale(a, b, scale, n):
         launch(_pointwise_scale_kernel, n, a, b, np.uint64(scale), n)
+
+    @staticmethod
+    def _chunks(a, source):
+        # Not a null pointer without a source: any valid array does, as it is not read.
+        return (a, -1) if source is None else (source, source.nbytes // 2)
 
     def _get_tables(self, n):
         if n not in self._tables:
@@ -199,16 +236,10 @@ class NTT:
             log_s += r
         return passes
 
-    @staticmethod
-    def _run_columns(a, n, table, log_s, r, inverse):
+    @classmethod
+    def _run_columns(cls, a, source, n, table, log_s, r, inverse):
         log_n = n.bit_length() - 1
         _ntt_columns_kernel(
             (n // _TILE,), (_TILE // 2,),
-            (a, table, log_n, log_s, r, (log_n + 1) // 2, inverse),
+            (a, *cls._chunks(a, source), table, log_n, log_s, r, (log_n + 1) // 2, inverse),
             shared_mem=_TILE * 8)
-
-    @staticmethod
-    def _run_tile(a, n, table, inverse):
-        tile = min(n, _TILE)
-        _ntt_tile_kernel((n // tile,), (tile // 2,), (a, table, tile, inverse),
-                         shared_mem=tile * 8)

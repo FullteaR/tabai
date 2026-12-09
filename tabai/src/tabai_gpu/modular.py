@@ -1,11 +1,12 @@
 import cupy as cp
 
+from .columns import Offset
 from .power import sliding_window
 from .utils import gpu_to_int, int_to_gpu
 
 # Small moduli do not use the GPU: launching the kernels of one step takes longer than
 # the same step on the host.
-_MODPOW_HOST_MAX_LIMBS = 320
+_MODPOW_HOST_MAX_LIMBS = 160
 
 
 class ModularExponentiator:
@@ -41,7 +42,6 @@ class BarrettResidues:
     # Together that is below 8 / B = d.  The floor then gives a/m - 1 - d < q <= a/m, so
     # 0 <= a - q m < (1 + d) m.
     def __init__(self, adder, multiplier, reciprocal, m, m_bits):
-        self._adder = adder
         self._multiplier = multiplier
         n = len(m)
         # Not always n + 1 limbs: when n is a power of two, the spare limb would double
@@ -52,8 +52,12 @@ class BarrettResidues:
         p_limbs = 2 * n + 1
         self._q_start = p_limbs - self._drop
         x = reciprocal.compute(m, m_bits, 32 * p_limbs)
-        self._mul_reciprocal = multiplier.by_fixed(x, 2 * self._width - self._drop)
-        self._mul_modulus = multiplier.by_fixed(m, self._width)
+        self._mul_reciprocal = multiplier.by_fixed(
+            x, 2 * self._width - self._drop, self._q_start + self._width)
+        # Not m itself: a - q m would need a launch for the subtraction, but a + q (-m)
+        # fits into the one that computes the product.
+        minus_m = adder.sub(int_to_gpu(0), self.pad(m))
+        self._mul_minus_modulus = multiplier.by_fixed(minus_m, self._width, self._width)
 
     def pad(self, limbs):
         padded = cp.zeros(self._width, dtype=cp.uint32)
@@ -61,7 +65,6 @@ class BarrettResidues:
         return padded
 
     def mul(self, x, y):
-        width = self._width
         a = self._multiplier.mul(x, y)
-        q = self._mul_reciprocal(a[self._drop:])[self._q_start:self._q_start + width]
-        return self._adder.sub(a[:width], self._mul_modulus(q)[:width])
+        q = self._mul_reciprocal(a[self._drop:])[self._q_start:]
+        return self._mul_minus_modulus(q, Offset(a[:self._width]))

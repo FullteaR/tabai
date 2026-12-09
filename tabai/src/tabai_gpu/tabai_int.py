@@ -114,12 +114,8 @@ class TabaiInt:
         engine = _get_engine()
         if self._sign == other_sign:
             return self._from_trimmed(*engine.add_trimmed(self._gpu, other._gpu), self._sign)
-        order = _compare_magnitudes(self._gpu, other._gpu)
-        if order == 0:
-            return TabaiInt(0)
-        if order > 0:
-            return self._from_trimmed(*engine.sub_trimmed(self._gpu, other._gpu), self._sign)
-        return self._from_trimmed(*engine.sub_trimmed(other._gpu, self._gpu), other_sign)
+        limbs, zero, negative = engine.difference_trimmed(self._gpu, other._gpu)
+        return self._from_trimmed(limbs, zero, other_sign if negative else self._sign)
 
     @_with_tabai_operand
     def __mul__(self, other: TabaiInt | int) -> TabaiInt:
@@ -137,8 +133,9 @@ class TabaiInt:
                     TabaiInt(0))
         if self._sign == other._sign:
             return self._from_trimmed(q, None, 1), self._from_trimmed(r, False, self._sign)
-        q, r = engine.add(q, engine.one), engine.sub(other._gpu, r)
-        return TabaiInt(q, -1), TabaiInt(r, other._sign)
+        r, _, _ = engine.difference_trimmed(other._gpu, r)
+        return (self._from_trimmed(*engine.add_trimmed(q, engine.one), -1),
+                self._from_trimmed(r, False, other._sign))
 
     @_with_tabai_operand
     def __floordiv__(self, other: TabaiInt | int) -> TabaiInt:

@@ -1,5 +1,5 @@
 from .addition import Adder
-from .carry import CarryResolver
+from .carry import CarryChain
 from .columns import ColumnReducer
 from .division import Divider, NewtonReciprocal
 from .limbs import Comparator, Trimmer
@@ -7,7 +7,6 @@ from .modular import ModularExponentiator
 from .multiplication import Multiplier, NTTMultiplier, SchoolbookMultiplier
 from .ntt import NTT
 from .power import Exponentiator
-from .runtime import Scratch
 from .utils import int_to_gpu
 
 
@@ -17,20 +16,16 @@ class GPUBigInt:
         self.one = int_to_gpu(1)
         self.trimmer = Trimmer()
         self.comparator = Comparator()
-        carries = CarryResolver(self.trimmer, (max_bits + 31) // 32)
-        self.adder = Adder(carries, self.trimmer)
+        self.chain = CarryChain(self.trimmer, (max_bits + 31) // 32)
+        self.adder = Adder(self.chain)
         self.ntt = NTT()
-        self.reducer = ColumnReducer(carries)
-        # Not one buffer per user: schoolbook and sharded products never overlap.
-        columns = Scratch()
+        self.reducer = ColumnReducer(self.chain)
         self.multiplier = Multiplier(
-            SchoolbookMultiplier(self.reducer, columns),
-            NTTMultiplier(self.reducer, self.ntt),
-            self.reducer, columns)
-        self.exponentiator = Exponentiator(self.multiplier, self.trimmer)
-        reciprocal = NewtonReciprocal(self.adder, self.multiplier)
-        self.divider = Divider(
-            self.adder, self.multiplier, self.trimmer, self.comparator, reciprocal)
+            SchoolbookMultiplier(self.chain), NTTMultiplier(self.reducer, self.ntt), self.reducer)
+        self.exponentiator = Exponentiator(self.multiplier, self.chain)
+        reciprocal = NewtonReciprocal(self.multiplier)
+        self.divider = Divider(self.adder, self.multiplier, self.chain,
+                               self.trimmer, self.comparator, reciprocal)
         self.modular_exponentiator = ModularExponentiator(
             self.adder, self.multiplier, self.trimmer, self.comparator, reciprocal)
 
@@ -49,11 +44,11 @@ class GPUBigInt:
     def add_trimmed(self, a, b):
         return self.adder.add_trimmed(a, b)
 
-    def sub_trimmed(self, a, b):
-        return self.adder.sub_trimmed(a, b)
+    def difference_trimmed(self, a, b):
+        return self.adder.difference_trimmed(a, b)
 
     def mul_trimmed(self, a, b):
-        return self.multiplier.mul_trimmed(a, b)
+        return self.chain.trim(self.multiplier.mul(a, b))
 
     def pow_trimmed(self, base, exp):
         return self.exponentiator.pow_trimmed(base, exp)
