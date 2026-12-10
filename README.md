@@ -72,6 +72,13 @@ Tesla T4, in ms.
 # tests
 pytest tests
 
+# model checking and proofs, on the host without a GPU
+docker compose run --rm verify
+
+# with a GPU run of tests
+pytest tests --junitxml=gpu.xml
+docker compose run --rm verify sh verification/verify.sh gpu.xml
+
 # all operations: one GPU, GMP and Python int
 python benchmarks/benchmark.py --gpu-mode single --backends tabai gmpy2 python \
     --bits 1000000 --pow-exponents 3

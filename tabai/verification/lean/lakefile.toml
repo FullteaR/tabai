@@ -1,0 +1,9 @@
+name = "tabai_verification"
+defaultTargets = ["Tabai", "tabai-model"]
+
+[[lean_lib]]
+name = "Tabai"
+
+[[lean_exe]]
+name = "tabai-model"
+root = "Main"
