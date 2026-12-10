@@ -17,13 +17,53 @@ end Tabai.Impl.limbs
 
 namespace Tabai.Impl.limbs
 
-theorem Trimmer.«__init__».spec : Todo := trivial
-theorem Trimmer.last_nonzero.spec : Todo := trivial
-theorem Trimmer.trim.spec : Todo := trivial
-theorem Trimmer.trim_with_bit_length.spec : Todo := trivial
-theorem Comparator.«__init__».spec : Todo := trivial
-theorem Comparator.compare.spec : Todo := trivial
-theorem find_last_nonzero.spec : Todo := trivial
-theorem compare_arrays.spec : Todo := trivial
+
+end Tabai.Impl.limbs
+
+namespace Tabai.Impl.limbs
+
+opaque Trimmer.last_nonzero : List Nat → Int
+opaque Trimmer.trim : List Nat → List Nat × Bool
+opaque Trimmer.trim_with_bit_length : List Nat → List Nat × Nat
+opaque Comparator.compare : List Nat → List Nat → Int
+
+def Trimmer.Finds : Prop := ∀ l, IsLimbs l → l ≠ [] → Trimmer.last_nonzero l = lastNonzero l
+
+def Trimmer.Trims : Prop := ∀ l, IsLimbs l →
+  Trimmer.trim l = (toLimbs (val l), decide (val l = 0)) ∧
+    (l ≠ [] → Trimmer.trim_with_bit_length l = (toLimbs (val l), bitLength (val l)))
+
+def Comparator.Compares : Prop := ∀ a b, IsLimbs a → IsLimbs b → a ≠ [] → b ≠ [] →
+  Comparator.compare a b = Int.sign ((val a : Int) - val b)
+
+end Tabai.Impl.limbs
+
+open Tabai.Impl.limbs in
+axiom Tested.test_components.test_last_nonzero_matches_model : Trimmer.Finds
+open Tabai.Impl.limbs in
+axiom Tested.test_limbs_model.test_trim_matches_model : Trimmer.Finds → Trimmer.Trims
+open Tabai.Impl.limbs in
+axiom Tested.test_components.test_compare_matches_model : Comparator.Compares
+
+namespace Tabai.Impl.limbs
+
+theorem Trimmer.«__init__».spec (h : Trimmer.Finds) : Trimmer.Trims :=
+  Tested.test_limbs_model.test_trim_matches_model h
+theorem Trimmer.last_nonzero.spec : Trimmer.Finds := Tested.test_components.test_last_nonzero_matches_model
+theorem Trimmer.trim.spec (h : Trimmer.Finds) (l : List Nat) (hl : IsLimbs l) :
+    Trimmer.trim l = (toLimbs (val l), decide (val l = 0)) :=
+  (Tested.test_limbs_model.test_trim_matches_model h l hl).1
+theorem Trimmer.trim_with_bit_length.spec (h : Trimmer.Finds) (l : List Nat) (hl : IsLimbs l)
+    (hne : l ≠ []) : Trimmer.trim_with_bit_length l = (toLimbs (val l), bitLength (val l)) :=
+  (Tested.test_limbs_model.test_trim_matches_model h l hl).2 hne
+theorem Comparator.«__init__».spec : Comparator.Compares := Tested.test_components.test_compare_matches_model
+theorem Comparator.compare.spec : Comparator.Compares := Tested.test_components.test_compare_matches_model
+
+end Tabai.Impl.limbs
+
+namespace Tabai.Impl.limbs
+
+theorem find_last_nonzero.spec : Trimmer.Finds := Tested.test_components.test_last_nonzero_matches_model
+theorem compare_arrays.spec : Comparator.Compares := Tested.test_components.test_compare_matches_model
 
 end Tabai.Impl.limbs

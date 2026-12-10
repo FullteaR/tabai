@@ -47,6 +47,23 @@ def answer : List String → String
   | ["cut", l, last] =>
     let (limbs, zero) := cut (natList l) last.toInt!
     s!"{showList limbs} {if zero then 1 else 0}"
+  | ["int_add", x, y] => toString (x.toInt! + y.toInt!)
+  | ["int_sub", x, y] => toString (x.toInt! - y.toInt!)
+  | ["int_mul", x, y] => toString (x.toInt! * y.toInt!)
+  | ["int_neg", x] => toString (-x.toInt!)
+  | ["int_abs", x] => toString x.toInt!.natAbs
+  | ["int_sign", x] => toString x.toInt!.sign
+  | ["int_divmod", x, y] =>
+    match Signed.divmod x.toInt! y.toInt! with
+    | none => "none"
+    | some (q, r) => s!"{q} {r}"
+  | ["int_pow", x, e] => showOpt (Signed.pow x.toInt! e.toInt!)
+  | ["int_powmod", x, e, m] => showOpt (Signed.powMod x.toInt! e.toInt! m.toInt!)
+  | ["repr", x] => Signed.repr x.toInt!
+  | ["from_trimmed", m, s] =>
+    let (v, sign) := Signed.fromTrimmed m.toNat! s.toInt!
+    s!"{v} {sign}"
+  | ["exponents", bBits, p] => showList (Newton.exponents bBits.toNat! p.toNat!)
   | request => s!"unknown request {request}"
 
 partial def serve (stdin stdout : IO.FS.Stream) : IO Unit := do

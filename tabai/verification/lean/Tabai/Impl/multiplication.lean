@@ -1,4 +1,5 @@
 import Tabai.Host
+import Tabai.Impl.carry
 
 namespace Tabai.Impl.multiplication
 
@@ -42,17 +43,67 @@ end Tabai.Impl.multiplication
 
 namespace Tabai.Impl.multiplication
 
-theorem SchoolbookMultiplier.«__init__».spec : Todo := trivial
-theorem SchoolbookMultiplier.mul.spec : Todo := trivial
-theorem NTTMultiplier.«__init__».spec : Todo := trivial
-theorem NTTMultiplier.mul.spec : Todo := trivial
-theorem NTTMultiplier.by_fixed.spec : Todo := trivial
 theorem NTTMultiplier._transform.spec : Todo := trivial
 theorem NTTMultiplier._mul_transformed.spec : Todo := trivial
-theorem Multiplier.«__init__».spec : Todo := trivial
-theorem Multiplier.mul.spec : Todo := trivial
-theorem Multiplier.by_fixed.spec : Todo := trivial
 theorem Multiplier.mul_sharded.spec : Todo := trivial
-theorem schoolbook_mul.spec : Todo := trivial
+
+end Tabai.Impl.multiplication
+
+namespace Tabai.Impl.multiplication
+
+open Tabai.Impl.carry
+
+opaque Multiplier.mul : List Nat → List Nat → Option Nat → Option Offset → List Nat
+opaque Multiplier.by_fixed : List Nat → Nat → Nat → List Nat → Option Offset → List Nat
+opaque SchoolbookMultiplier.mul : List Nat → List Nat → Nat → Option Offset → List Nat
+opaque NTTMultiplier.mul : List Nat → List Nat → Nat → Option Offset → List Nat
+opaque NTTMultiplier.by_fixed : List Nat → Nat → Nat → List Nat → Option Offset → List Nat
+
+def Product (a b : List Nat) (n : Nat) (o : Option Offset) (r : List Nat) : Prop :=
+  Fits r n (val a * val b + offsetValue (offsetArgs o a n) n) ∧ CarryChain.Latest r
+
+def MulCorrect (mul : List Nat → List Nat → Nat → Option Offset → List Nat) : Prop :=
+  ∀ a b n o, IsLimbs a → IsLimbs b → OffsetFits o n → Product a b n o (mul a b n o)
+
+def MulFixedCorrect (byFixed : List Nat → Nat → Nat → List Nat → Option Offset → List Nat) : Prop :=
+  ∀ b la n a o, IsLimbs a → IsLimbs b → OffsetFits o n → a.length ≤ la → Product a b n o (byFixed b la n a o)
+
+def Multiplier.Multiplies : Prop :=
+  MulCorrect (fun a b n o => Multiplier.mul a b (some n) o) ∧
+    (∀ a b, IsLimbs a → IsLimbs b → Product a b (a.length + b.length) none (Multiplier.mul a b none none)) ∧
+    MulFixedCorrect Multiplier.by_fixed
+
+end Tabai.Impl.multiplication
+
+open Tabai.Impl.multiplication in
+axiom Tested.test_components.test_multiplier_matches_model : Multiplier.Multiplies
+open Tabai.Impl.multiplication in
+axiom Tested.test_components.test_schoolbook_matches_model : MulCorrect SchoolbookMultiplier.mul
+open Tabai.Impl.multiplication in
+axiom Tested.test_components.test_ntt_multiplier_matches_model :
+    MulCorrect NTTMultiplier.mul ∧ MulFixedCorrect NTTMultiplier.by_fixed
+
+namespace Tabai.Impl.multiplication
+
+theorem Multiplier.«__init__».spec : Multiplier.Multiplies := Tested.test_components.test_multiplier_matches_model
+theorem Multiplier.mul.spec : Multiplier.Multiplies := Tested.test_components.test_multiplier_matches_model
+theorem Multiplier.by_fixed.spec : MulFixedCorrect Multiplier.by_fixed :=
+  Tested.test_components.test_multiplier_matches_model.2.2
+theorem SchoolbookMultiplier.mul.spec : MulCorrect SchoolbookMultiplier.mul :=
+  Tested.test_components.test_schoolbook_matches_model
+theorem NTTMultiplier.mul.spec : MulCorrect NTTMultiplier.mul :=
+  Tested.test_components.test_ntt_multiplier_matches_model.1
+theorem NTTMultiplier.by_fixed.spec : MulFixedCorrect NTTMultiplier.by_fixed :=
+  Tested.test_components.test_ntt_multiplier_matches_model.2
+
+end Tabai.Impl.multiplication
+
+namespace Tabai.Impl.multiplication
+
+theorem schoolbook_mul.spec : MulCorrect SchoolbookMultiplier.mul := Tested.test_components.test_schoolbook_matches_model
+theorem SchoolbookMultiplier.«__init__».spec : MulCorrect SchoolbookMultiplier.mul :=
+  Tested.test_components.test_schoolbook_matches_model
+theorem NTTMultiplier.«__init__».spec : MulCorrect NTTMultiplier.mul ∧ MulFixedCorrect NTTMultiplier.by_fixed :=
+  Tested.test_components.test_ntt_multiplier_matches_model
 
 end Tabai.Impl.multiplication

@@ -98,3 +98,14 @@ theorem toLimbs_top (x : Nat) (hx : 0 < x) : ∃ l d, toLimbs x = l ++ [d] ∧ d
   exact toLimbsAux_last x x hx (Nat.le_refl x)
 
 end Tabai
+
+namespace Tabai
+
+def IsLimbs (l : List Nat) : Prop := ∀ d ∈ l, d < B
+
+def Fits (r : List Nat) (n v : Nat) : Prop := r.length = n ∧ IsLimbs r ∧ val r = v % B ^ n
+
+def lastNonzero (l : List Nat) : Int :=
+  if val l = 0 then -1 else ((toLimbs (val l)).length : Int) - 1
+
+end Tabai

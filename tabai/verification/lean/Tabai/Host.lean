@@ -137,4 +137,15 @@ theorem cut_spec (l : List Nat) (last : Int) (h : ∀ i, last < i → ∀ d, l[i
     rw [val_append, hz]
     simp
 
+def OffsetFits (o : Option Offset) (n : Nat) : Prop :=
+  ∀ o', o = some o' → IsLimbs o'.addend ∧ o'.minusAt.getD n ≤ n
+
+def colsValue : List Nat → Nat
+  | [] => 0
+  | x :: c => x + 2 ^ 16 * colsValue c
+
+def sumLimbs (f : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 => sumLimbs f k + f k * B ^ k
+
 end Tabai
