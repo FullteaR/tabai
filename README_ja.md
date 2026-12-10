@@ -72,6 +72,13 @@ Tesla T4、単位は ms。
 # テスト
 pytest tests
 
+# モデル検査と証明 (ホストで実行、GPU 不要)
+docker compose run --rm verify
+
+# GPU でのテスト結果も含める
+pytest tests --junitxml=gpu.xml
+docker compose run --rm verify sh verification/verify.sh gpu.xml
+
 # 全演算を 1 GPU・GMP・Python int で比較
 python benchmarks/benchmark.py --gpu-mode single --backends tabai gmpy2 python \
     --bits 1000000 --pow-exponents 3
