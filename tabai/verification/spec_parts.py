@@ -158,3 +158,13 @@ class SpecParts:
         self.multiplier = SpecMultiplier(self.launches)
         self.trimmer = SpecTrimmer()
         self.comparator = SpecComparator()
+        self.reducer = SpecReducer(self.launches)
+
+
+class SpecReducer:
+    def __init__(self, launches):
+        self._launches = launches
+
+    def reduce(self, columns, n_cols, n_limbs, offset=None):
+        total = sum(int(c) << (16 * i) for i, c in enumerate(columns.get().tolist()[:n_cols]))
+        return self._launches.record(fits(total + offset_value(offset, columns, n_limbs), n_limbs))

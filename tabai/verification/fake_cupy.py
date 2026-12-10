@@ -273,7 +273,7 @@ class RawKernel:
     _SIGNATURE = r'extern\s+"C"\s+__global__\s+void\s+{name}\s*\(([^)]*)\)'
 
     def __init__(self, code, name):
-        self.name = name
+        self.code, self.name = code, name
         params = re.search(self._SIGNATURE.format(name=re.escape(name)), code).group(1)
         self.params = [self._parse(p) for p in params.split(",")]
 

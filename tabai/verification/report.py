@@ -115,7 +115,9 @@ def main(axioms_path, *junit_paths):
             print(f"{status:<20} {unit}")
     for unit in unknown:
         print(f"{'no such unit':<20} {unit}")
+    gaps = sum(len(counts.get(s, [])) for s in UNIT_ORDER[:-2]) + len(unknown)
+    return 1 if gaps else 0
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    sys.exit(main(*sys.argv[1:]))

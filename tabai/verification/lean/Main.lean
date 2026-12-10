@@ -9,12 +9,17 @@ def showList (l : List Nat) : String :=
 
 def optNat (s : String) : Option Nat := if s = "none" then none else some s.toNat!
 
+def optList (s : String) : Option (List Nat) := if s = "none" then none else some (natList s)
+
 def showOpt {α} [ToString α] : Option α → String
   | none => "none"
   | some x => toString x
 
 def showArgs (args : List Nat × Nat × Nat × Nat) : String :=
   s!"{showList args.1} {args.2.1} {args.2.2.1} {args.2.2.2}"
+
+def showPhases (phases : List (Nat → List Nat)) (threads : Nat) : String :=
+  ";".intercalate (phases.map fun ph => "|".intercalate ((List.range threads).map (showList ∘ ph)))
 
 def answer : List String → String
   | ["P"] => toString Goldilocks.P
@@ -64,6 +69,35 @@ def answer : List String → String
     let (v, sign) := Signed.fromTrimmed m.toNat! s.toInt!
     s!"{v} {sign}"
   | ["exponents", bBits, p] => showList (Newton.exponents bBits.toNat! p.toNat!)
+  | ["ntt_table", n, root] => showList (Ntt.table n.toNat! root.toNat!)
+  | ["ntt_bitrev", r, row] => toString (Ntt.bitrev r.toNat! row.toNat!)
+  | ["ntt_load", a, s, n] => showList (Ntt.loadAll (natList a) (optList s) n.toNat!)
+  | ["ntt_forward", n, root, x] => showList (Ntt.forward n.toNat! root.toNat! (natList x))
+  | ["ntt_multiply", n, root, rootInv, b, scale, x] =>
+    showList (Ntt.multiply n.toNat! root.toNat! rootInv.toNat! (optList b) scale.toNat! (natList x))
+  | ["ntt_tile", size, root, rootInv, mode, b, scale, x] =>
+    showList (Ntt.tileTransform size.toNat! root.toNat! rootInv.toNat! mode.toNat! (natList b) scale.toNat! (natList x))
+  | ["ntt_columns", n, root, logS, r, inverse, x] =>
+    showList (Ntt.columns n.toNat! root.toNat! logS.toNat! r.toNat! (inverse = "1") (natList x))
+  | ["ntt_twist", root, v, column, row, r, shift] =>
+    toString (Ntt.twist root.toNat! v.toNat! column.toNat! row.toNat! r.toNat! shift.toNat!)
+  | ["carry_state", x] => toString (Carry.carryState x.toNat!)
+  | ["carry_look_back", states] =>
+    let l := natList states
+    s!"{showList ((List.range l.length).map (Carry.incoming l))} {showList ((List.range l.length).map (Carry.published l))}"
+  | ["carry_chain", isSub, limbs, states] =>
+    s!"{showList (Carry.chainResult (isSub = "1") (natList limbs) (natList states))} {Carry.carryOut (natList states)}"
+  | ["limb_index", b, overlap, t] => toString (Carry.limbIndex b.toNat! overlap.toNat! t.toNat!)
+  | ["shard_stage", inverse, upper, a, partner, w] =>
+    toString (Ntt.shardStage (inverse = "1") (upper = "1") a.toNat! partner.toNat! w.toNat!)
+  | ["gather_inverse", lower, upper, w] =>
+    let (x, y) := Ntt.gatherInverse lower.toNat! upper.toNat! w.toNat!
+    s!"{x} {y}"
+  | ["poly_mul", x, y] => showList (Poly.polyMul (natList x) (natList y))
+  | ["tile_phases", s, mode] =>
+    showPhases (Ntt.tilePhases s.toNat! mode.toNat!) (Ntt.tileThreads (2 ^ s.toNat!))
+  | ["column_phases", r, inverse] => showPhases (Ntt.columnPhases r.toNat! (inverse = "1")) 512
+  | ["column_index", logS, r, block, x] => toString (Ntt.columnIndex logS.toNat! r.toNat! block.toNat! x.toNat!)
   | request => s!"unknown request {request}"
 
 partial def serve (stdin stdout : IO.FS.Stream) : IO Unit := do
