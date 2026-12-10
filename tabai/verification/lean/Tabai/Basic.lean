@@ -1,5 +1,8 @@
 namespace Tabai
 
+-- Not `True` itself: the report finds placeholders by this name.
+def Todo : Prop := True
+
 -- Not well-founded recursion on `e`: the kernel would not unfold it, and `decide +kernel`
 -- evaluates this on 64-bit exponents.
 def powModAux : Nat → Nat → Nat → Nat → Nat

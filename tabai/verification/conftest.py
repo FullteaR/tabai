@@ -9,6 +9,7 @@ sys.path.insert(0, os.environ.get("TABAI_SRC", str(pathlib.Path(__file__).resolv
 import fake_cupy  # noqa: E402
 
 sys.modules["cupy"] = fake_cupy
+sys.set_int_max_str_digits(0)
 
 
 @pytest.fixture(scope="session")

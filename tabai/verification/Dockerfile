@@ -8,8 +8,9 @@ ADD https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar /o
 
 COPY lean/lean-toolchain /tmp/lean-toolchain
 RUN curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-    | sh -s -- -y --no-modify-path --default-toolchain "$(cat /tmp/lean-toolchain)"
+    | sh -s -- -y --no-modify-path --default-toolchain none
 ENV PATH=/root/.elan/bin:$PATH PYTHONDONTWRITEBYTECODE=1
+RUN elan toolchain install "$(cat /tmp/lean-toolchain)" && elan default "$(cat /tmp/lean-toolchain)"
 
 WORKDIR /mnt
 CMD ["sh", "verification/verify.sh"]
