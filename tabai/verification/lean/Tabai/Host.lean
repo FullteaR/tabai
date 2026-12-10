@@ -1,0 +1,140 @@
+import Tabai.Limbs
+
+namespace Tabai
+
+def launchGrid (n : Nat) : Nat := (n + 255) / 256
+
+theorem launchGrid_spec (n : Nat) : n ≤ launchGrid n * 256 ∧ launchGrid n * 256 < n + 256 ∧
+    (1 ≤ n → 1 ≤ launchGrid n) := by
+  unfold launchGrid; omega
+
+def transformLength (nLimbs : Nat) : Option Nat :=
+  let n := 2 ^ bitLength (2 * nLimbs - 2)
+  if n ≥ 2 ^ 31 then none else some n
+
+theorem transformLength_spec (nLimbs n : Nat) (hn : 1 ≤ nLimbs) (h : transformLength nLimbs = some n) :
+    2 * nLimbs - 1 ≤ n ∧ n < 2 * (2 * nLimbs - 1) ∧ n.isPowerOfTwo ∧ n < 2 ^ 31 := by
+  unfold transformLength at h
+  dsimp only at h
+  split at h
+  · simp at h
+  · simp only [Option.some.injEq] at h
+    subst h
+    have hlt := lt_two_pow_bitLength (2 * nLimbs - 2)
+    refine ⟨by omega, ?_, ⟨_, rfl⟩, by omega⟩
+    by_cases h0 : 2 * nLimbs - 2 = 0
+    · rw [h0]; simp [bitLength]; omega
+    · have := two_pow_bitLength_le (2 * nLimbs - 2) (by omega)
+      omega
+
+def isSchoolbook (la lb : Nat) : Bool := la * lb ≤ 1664 * 1664 || min la lb ≤ 1280
+
+theorem isSchoolbook_short (la lb : Nat) (h : isSchoolbook la lb = true) : min la lb ≤ 1664 := by
+  unfold isSchoolbook at h
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h
+  rcases h with h | h
+  · by_cases hm : min la lb ≤ 1664
+    · exact hm
+    · have ha : 1664 < la := by omega
+      have hb : 1664 < lb := by omega
+      have := Nat.mul_lt_mul'' ha hb
+      omega
+  · omega
+
+def convolverFor (minBits : Option Nat) (la lb : Nat) : Option Nat :=
+  match minBits with
+  | some m => if 32 * max la lb ≥ m then some m else none
+  | none => none
+
+theorem convolverFor_spec (minBits : Option Nat) (la lb m : Nat)
+    (h : convolverFor minBits la lb = some m) : minBits = some m ∧ m ≤ 32 * max la lb := by
+  unfold convolverFor at h
+  split at h
+  · split at h
+    · simp_all
+    · simp at h
+  · simp at h
+
+structure Offset where
+  addend : List Nat
+  shift : Nat
+  minusAt : Option Nat
+  deriving Inhabited
+
+def kernelArgs (o : Offset) (n : Nat) : List Nat × Nat × Nat × Nat :=
+  (o.addend, o.addend.length, o.shift, o.minusAt.getD n)
+
+def offsetArgs (o : Option Offset) (operand : List Nat) (n : Nat) : List Nat × Nat × Nat × Nat :=
+  match o with
+  | none => (operand, 0, 0, n)
+  | some o => kernelArgs o n
+
+def offsetValue (args : List Nat × Nat × Nat × Nat) (n : Nat) : Nat :=
+  (val (args.1.take args.2.1) * B ^ args.2.2.1 + B ^ n - B ^ args.2.2.2) % B ^ n
+
+theorem offsetArgs_none (operand : List Nat) (n : Nat) : offsetValue (offsetArgs none operand n) n = 0 := by
+  simp [offsetValue, offsetArgs, val]
+
+theorem offsetArgs_some (o : Offset) (operand : List Nat) (n : Nat) :
+    offsetValue (offsetArgs (some o) operand n) n
+      = (val o.addend * B ^ o.shift + B ^ n - B ^ (o.minusAt.getD n)) % B ^ n := by
+  simp [offsetValue, offsetArgs, kernelArgs]
+
+def chunkCount (sourceBytes : Option Nat) : Int :=
+  match sourceBytes with
+  | none => -1
+  | some bytes => bytes / 2
+
+def columnPasses (n : Nat) : List (Nat × Nat) :=
+  let stages := bitLength n - 11
+  let count := (stages + 6) / 7
+  let rec go : Nat → Nat → Nat → List (Nat × Nat)
+    | 0, _, _ => []
+    | fuel + 1, i, logS =>
+      let r := (stages + i) / count
+      (logS, r) :: go fuel (i + 1) (logS + r)
+  go count 0 10
+
+def Covers : List (Nat × Nat) → Nat → Nat → Bool
+  | [], lo, hi => lo == hi
+  | (s, r) :: rest, lo, hi => s == lo && 1 ≤ r && r ≤ 7 && Covers rest (lo + r) hi
+
+theorem columnPasses_cover : ∀ k < 32, Covers (columnPasses (2 ^ k)) 10 (max 10 k) = true := by
+  decide +kernel
+
+theorem val_append (l t : List Nat) : val (l ++ t) = val l + B ^ l.length * val t := by
+  induction l with
+  | nil => simp [val]
+  | cons x l ih => simp [val, ih, Nat.pow_succ]; grind
+
+theorem val_zeros (t : List Nat) (h : ∀ d ∈ t, d = 0) : val t = 0 := by
+  induction t with
+  | nil => rfl
+  | cons x t ih => simp_all [val]
+
+def cut (l : List Nat) (last : Int) : List Nat × Bool :=
+  if last < 0 then ([0], true) else (l.take (last.toNat + 1), false)
+
+theorem cut_spec (l : List Nat) (last : Int) (h : ∀ i, last < i → ∀ d, l[i.toNat]? = some d → d = 0) :
+    val (cut l last).1 = val l ∧ ((cut l last).2 = true ↔ last < 0) := by
+  unfold cut
+  split
+  · refine ⟨?_, by simp_all⟩
+    rw [val_zeros l]
+    · simp [val]
+    · intro d hd
+      obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hd
+      exact h i (by omega) _ (by simp [hi])
+  · refine ⟨?_, by simp_all⟩
+    have hz : val (l.drop (last.toNat + 1)) = 0 := by
+      apply val_zeros
+      intro d hd
+      obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hd
+      have hidx : (↑(last.toNat + 1 + i) : Int).toNat = last.toNat + 1 + i := Int.toNat_natCast _
+      exact h (↑(last.toNat + 1 + i)) (by omega) (l.drop (last.toNat + 1))[i]
+        (by rw [hidx, List.getElem_drop]; exact List.getElem?_eq_getElem _)
+    conv => rhs; rw [← List.take_append_drop (last.toNat + 1) l]
+    rw [val_append, hz]
+    simp
+
+end Tabai

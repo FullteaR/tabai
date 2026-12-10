@@ -13,4 +13,7 @@ run_cmd do
     if (← findDeclarationRanges? name).isNone then continue
     let axioms ← collectAxioms name
     let names := axioms.map (·.toString) |>.qsort (· < ·)
-    IO.println (Json.mkObj [("theorem", toJson name.toString), ("axioms", toJson names)]).compress
+    let path := name.components.filterMap fun | .str _ s => some s | _ => none
+    let placeholder := (← getConstInfo name).type.isConstOf ``Tabai.Todo
+    IO.println (Json.mkObj [("theorem", toJson name.toString), ("path", toJson path),
+      ("axioms", toJson names), ("placeholder", toJson placeholder)]).compress
