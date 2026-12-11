@@ -6,9 +6,15 @@ GPU-accelerated arbitrary-precision integers for Python.
 
 ## Install
 
-Requires an NVIDIA GPU and Docker.
+Requires an NVIDIA GPU.
 
 ```bash
+# CUDA 13: tabai[cuda13]; CuPy already installed: tabai
+pip install "tabai[cuda12] @ git+https://github.com/FullteaR/tabai.git"
+```
+
+```bash
+# Docker
 git clone https://github.com/FullteaR/tabai.git
 cd tabai
 docker compose up -d --build

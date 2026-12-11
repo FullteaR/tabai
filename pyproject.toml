@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tabai"
+version = "0.1.0"
+description = "GPU-accelerated arbitrary-precision integers for Python."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+
+# Not a plain cupy dependency: that builds CuPy from source, and the prebuilt wheels are split by CUDA major version.
+[project.optional-dependencies]
+cuda12 = ["cupy-cuda12x>=14"]
+cuda13 = ["cupy-cuda13x>=14"]
+
+[project.urls]
+Source = "https://github.com/FullteaR/tabai"
+
+[tool.setuptools.packages.find]
+where = ["tabai/src"]

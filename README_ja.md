@@ -6,9 +6,15 @@ GPU で動く Python の多倍長整数ライブラリ。
 
 ## インストール
 
-NVIDIA GPU と Docker が必要です。
+NVIDIA GPU が必要です。
 
 ```bash
+# CUDA 13 なら tabai[cuda13]、CuPy が入っていれば tabai
+pip install "tabai[cuda12] @ git+https://github.com/FullteaR/tabai.git"
+```
+
+```bash
+# Docker
 git clone https://github.com/FullteaR/tabai.git
 cd tabai
 docker compose up -d --build
