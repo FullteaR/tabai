@@ -1,23 +1,59 @@
 import decimal
 import random
 
+import pytest
+
 from spec_parts import SpecParts
 from tabai_gpu import power
 from tabai_gpu.utils import int_to_gpu
 
 
 def test_sliding_window_matches_model(model):
-    # Not a commutative mul: an affine map with random coefficients tells apart any two
-    # different orders of products, so equal results mean the same products.
+    # A noncommutative, nonassociative operation checks the dependencies of the
+    # products actually used, even when unused table entries are never computed.
     rng = random.Random(0)
     p = (1 << 61) - 1
     limits = [int(n) for n in model("window_limits").split()]
     lengths = [n + d for n in limits for d in (0, 1)] + [rng.randrange(2, 6000) for _ in range(20)]
     exponents = list(range(1, 400)) + [rng.getrandbits(n - 1) | 1 << (n - 1) for n in lengths]
+    for n in lengths:
+        exponents.extend((1 << (n - 1), (1 << (n - 1)) + 1, (1 << n) - 1))
+    # Larger odd powers first become necessary after the accumulator is live;
+    # later windows then reuse smaller, already cached powers.
+    exponents.extend(int("1" + "0" * 200 + tail, 2)
+                     for tail in ("10100011111000101", "11111000101000111"))
     for exp in exponents:
         a, b, c, base = (rng.randrange(p) for _ in range(4))
         result = power.sliding_window(lambda x, y: (a * x + b * y + c) % p, base, exp)
         assert result == int(model("sliding_window", a, b, c, p, base, exp)), exp
+
+
+@pytest.mark.parametrize("bits", [1, 2, 8, 9, 24, 25, 70, 71, 196, 197, 540, 541, 1792, 1793, 4608, 4609])
+def test_sliding_window_sparse_product_count(bits):
+    for exponent, expected in ((1 << (bits - 1), bits - 1),
+                               ((1 << (bits - 1)) + 1, bits)):
+        products = []
+
+        def mul(x, y):
+            products.append((x, y))
+            return x * y % 65537
+
+        assert power.sliding_window(mul, 7, exponent) == pow(7, exponent, 65537)
+        assert len(products) == expected
+
+
+@pytest.mark.parametrize("bits, expected", [(9, 13), (25, 34), (71, 92), (197, 247),
+                                           (541, 657), (1793, 2106), (4609, 5305)])
+def test_sliding_window_dense_product_count(bits, expected):
+    products = []
+
+    def mul(x, y):
+        products.append((x, y))
+        return x * y % 65537
+
+    exponent = (1 << bits) - 1
+    assert power.sliding_window(mul, 7, exponent) == pow(7, exponent, 65537)
+    assert len(products) == expected
 
 
 def _log2_slack(bound, low_limbs, result):
@@ -47,7 +83,7 @@ def test_pow_trimmed_matches_model():
     rng = random.Random(2)
     bases = [0, 1, 2, 3, 7, 2**31, 2**32 - 1, 2**32, 2**32 + 1, 2**64 - 1, 2**64, 3**40,
              rng.getrandbits(100), rng.getrandbits(1000), 2**(32 * 5) - 1, 2**(32 * 5)]
-    exponents = list(range(1, 34)) + [63, 64, 65, 100, 255, 256, 1000]
+    exponents = list(range(1, 34)) + [63, 64, 65, 100, 255, 256, 1000, 65537]
     for base in bases:
         for exp in exponents:
             if base.bit_length() * exp > 400_000:

@@ -9,6 +9,13 @@ axiom Tested.test_power_model.test_sliding_window_matches_model :
 
 namespace Tabai.Impl.power
 
+-- A cache prefix can be extended when a window first requests its next entry.
+-- Computing later entries is unnecessary for the correctness of this entry.
+theorem sliding_window.cache_step {α : Type} (mul : α → α → α) (base squared cached : α)
+    (i : Nat) (hs : squared = mul base base) (hc : cached = Tabai.Power.oddPower mul base i) :
+    mul cached squared = Tabai.Power.oddPower mul base (i + 1) := by
+  simp [Tabai.Power.oddPower, hs, hc]
+
 theorem sliding_window.spec {β : Type} (mul : Nat → Nat → Nat) (f : Nat → β) (op : β → β → β) (one : β)
     (assoc : ∀ x y z, op (op x y) z = op x (op y z)) (one_left : ∀ x, op one x = x)
     (one_right : ∀ x, op x one = x) (hf : ∀ x y, f (mul x y) = op (f x) (f y)) (base exp : Nat)

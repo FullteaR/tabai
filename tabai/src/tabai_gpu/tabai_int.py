@@ -173,6 +173,8 @@ class TabaiInt:
             raise ValueError("pow() 3rd argument cannot be 0")
         if exp == 0:
             return TabaiInt(1) % modulus
+        if exp == 1:
+            return self % modulus
         magnitude = abs(modulus)
         residue = self % magnitude
         power = self._from_trimmed(

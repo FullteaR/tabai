@@ -43,6 +43,16 @@ def test_every_window_size(on_gpu, exponent_bits):
         assert pow(TabaiInt(base), exponent, m).to_cpu() == pow(base, exponent, m)
 
 
+def test_exponent_one_skips_power_engine(on_gpu, monkeypatch):
+    def unexpected_power(*args):
+        raise AssertionError("exponent one must not prepare modular exponentiation")
+
+    monkeypatch.setattr(modular.ModularExponentiator, "pow_trimmed", unexpected_power)
+    for m in (1, -1, 19, -19, 2**6000 - 1, -(2**6000 - 1)):
+        for base in (0, 1, -1, m - 1, m, m + 1, 2**50000 + 7, -(2**50000 + 7)):
+            assert pow(TabaiInt(base), 1, m).to_cpu() == pow(base, 1, m)
+
+
 @pytest.mark.parametrize("n_limbs", [1, 2, 3, 16, 64])
 @pytest.mark.parametrize("top_limb", [1, 2**31, 2**32 - 17, 2**32 - 16, 2**32 - 1])
 def test_residue_bound(on_gpu, n_limbs, top_limb):
