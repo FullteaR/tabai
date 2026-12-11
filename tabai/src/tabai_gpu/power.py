@@ -4,7 +4,7 @@ import math
 from .utils import gpu_to_int
 
 # Entry k-1 is the longest exponent, in bits, for which a k-bit window is used.
-# Not one fixed window: k bits cost 2^(k-1) - 1 extra products up front, which short
+# Wider windows can need up to 2^(k-1) precomputation products, which short
 # exponents never earn back.
 # Not more than 8 bits: each further bit doubles the table in GPU memory and saves at
 # most 1% of the products.
@@ -19,10 +19,7 @@ def sliding_window(mul, base, exp):
     bits = f"{exp:b}"
     k = 1 + bisect_left(_POW_WINDOW_LIMITS, len(bits))
     odd_powers = [base]
-    if k > 1:
-        base_squared = mul(base, base)
-        for _ in range(3, 1 << k, 2):
-            odd_powers.append(mul(odd_powers[-1], base_squared))
+    base_squared = None
 
     # Not started from 1: the squarings of 1 would be wasted launches.
     result = None
@@ -33,7 +30,15 @@ def sliding_window(mul, base, exp):
             i += 1
             continue
         window = bits[i:i + k].rstrip("0")
-        odd_power = odd_powers[int(window, 2) >> 1]
+        power_index = int(window, 2) >> 1
+        # Grow only as far as a window actually needs. Sparse exponents such as
+        # 65537 need no odd powers beyond base, regardless of their bit length.
+        if power_index >= len(odd_powers):
+            if base_squared is None:
+                base_squared = mul(base, base)
+            for _ in range(len(odd_powers), power_index + 1):
+                odd_powers.append(mul(odd_powers[-1], base_squared))
+        odd_power = odd_powers[power_index]
         if result is None:
             result = odd_power
         else:

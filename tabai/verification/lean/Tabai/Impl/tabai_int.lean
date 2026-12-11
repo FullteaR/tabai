@@ -239,6 +239,11 @@ theorem TabaiInt._pow_mod.spec (he : EngineCorrect) (x : Int) (e : Nat) (m : Int
   have := (Tested.test_tabai_int_model.test_power_matches_model he x e none).2.2 m
   simpa using this
 
+theorem TabaiInt._pow_mod.exponent_one (he : EngineCorrect) (x m : Int) :
+    TabaiInt._pow_mod x 1 m = TabaiInt.«__mod__» x m := by
+  rw [TabaiInt._pow_mod.spec he, TabaiInt.«__mod__».spec he]
+  simp [Signed.powMod, Int.pow_succ]
+
 theorem TabaiInt.«__rpow__».spec (he : EngineCorrect) (e x : Int) (m : Option Int) :
     TabaiInt.«__rpow__» e x m = Signed.power x e m :=
   (Tested.test_tabai_int_model.test_power_matches_model he x e m).2.1

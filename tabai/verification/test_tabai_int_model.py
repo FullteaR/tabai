@@ -226,6 +226,20 @@ def test_power_matches_model(spec_engine, model):
                     assert _outcome(lambda: t._pow_mod(e, TabaiInt(m))) == expected
 
 
+def test_pow_mod_one_uses_only_remainder(spec_engine, monkeypatch):
+    def unexpected_power(*args):
+        raise AssertionError("exponent one must not prepare modular exponentiation")
+
+    monkeypatch.setattr(SpecEngine, "pow_mod_trimmed", unexpected_power)
+    for x in VALUES + LARGE:
+        t = TabaiInt(x)
+        for m in (1, -1, 7, -7, 2**8192 + 17, -(2**8192 + 17)):
+            assert pow(t, 1, m).to_cpu() == x % m
+            assert pow(t, TabaiInt(1), TabaiInt(m)).to_cpu() == x % m
+        with pytest.raises(ValueError, match="cannot be 0"):
+            pow(t, 1, 0)
+
+
 def test_comparison_matches_model(spec_engine, model):
     for x, t in _operands():
         for y, u in _operands():
