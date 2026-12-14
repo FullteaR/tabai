@@ -5,6 +5,7 @@ import Tabai.Power
 import Tabai.Limbs
 import Tabai.Layout
 import Tabai.Host
+import Tabai.Cyclic
 import Tabai.Signed
 import Tabai.Arith
 import Tabai.Newton

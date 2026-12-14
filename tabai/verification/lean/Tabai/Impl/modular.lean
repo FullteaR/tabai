@@ -37,28 +37,35 @@ end Tabai.Impl.modular
 open Tabai.Impl.modular Tabai.Impl.addition Tabai.Impl.limbs Tabai.Impl.multiplication Tabai.Impl.division
 
 axiom Tested.test_modular_model.test_barrett_matches_model :
-    Adder.Adds → Multiplier.Multiplies → NewtonReciprocal.Reciprocates →
+    Adder.Adds → Multiplier.Multiplication → NewtonReciprocal.Reciprocates →
       BarrettResidues.Reduces ∧ BarrettResidues.Pads
 axiom Tested.test_modular_model.test_pow_trimmed_matches_model :
-    Adder.Adds → Trimmer.Trims → Comparator.Compares → Multiplier.Multiplies → NewtonReciprocal.Reciprocates →
+    Adder.Adds → Trimmer.Trims → Comparator.Compares → Multiplier.Multiplication → NewtonReciprocal.Reciprocates →
       ModularExponentiator.Powers
 
 namespace Tabai.Impl.modular
 
 open Tabai.Impl.addition Tabai.Impl.limbs Tabai.Impl.multiplication Tabai.Impl.division
 
-theorem BarrettResidues.mul.spec (ha : Adder.Adds) (hm : Multiplier.Multiplies) : BarrettResidues.Reduces :=
-  (Tested.test_modular_model.test_barrett_matches_model ha hm (NewtonReciprocal.compute.spec hm)).1
-theorem BarrettResidues.«__init__».spec (ha : Adder.Adds) (hm : Multiplier.Multiplies) :
+theorem BarrettResidues.mul.spec (ha : Adder.Adds) (hm : Multiplier.Multiplies) (hc : Multiplier.MultipliesCyclic) :
     BarrettResidues.Reduces :=
-  BarrettResidues.mul.spec ha hm
-theorem BarrettResidues.pad.spec (ha : Adder.Adds) (hm : Multiplier.Multiplies) : BarrettResidues.Pads :=
-  (Tested.test_modular_model.test_barrett_matches_model ha hm (NewtonReciprocal.compute.spec hm)).2
+  (Tested.test_modular_model.test_barrett_matches_model ha (Multiplier.cyclic_width.multiplication hm hc)
+    (NewtonReciprocal.compute.spec hm hc)).1
+theorem BarrettResidues.«__init__».spec (ha : Adder.Adds) (hm : Multiplier.Multiplies)
+    (hc : Multiplier.MultipliesCyclic) : BarrettResidues.Reduces :=
+  BarrettResidues.mul.spec ha hm hc
+theorem BarrettResidues.pad.spec (ha : Adder.Adds) (hm : Multiplier.Multiplies) (hc : Multiplier.MultipliesCyclic) :
+    BarrettResidues.Pads :=
+  (Tested.test_modular_model.test_barrett_matches_model ha (Multiplier.cyclic_width.multiplication hm hc)
+    (NewtonReciprocal.compute.spec hm hc)).2
 theorem ModularExponentiator.pow_trimmed.spec (ha : Adder.Adds) (ht : Trimmer.Trims)
-    (hc : Comparator.Compares) (hm : Multiplier.Multiplies) : ModularExponentiator.Powers :=
-  Tested.test_modular_model.test_pow_trimmed_matches_model ha ht hc hm (NewtonReciprocal.compute.spec hm)
+    (hcmp : Comparator.Compares) (hm : Multiplier.Multiplies) (hc : Multiplier.MultipliesCyclic) :
+    ModularExponentiator.Powers :=
+  Tested.test_modular_model.test_pow_trimmed_matches_model ha ht hcmp (Multiplier.cyclic_width.multiplication hm hc)
+    (NewtonReciprocal.compute.spec hm hc)
 theorem ModularExponentiator.«__init__».spec (ha : Adder.Adds) (ht : Trimmer.Trims)
-    (hc : Comparator.Compares) (hm : Multiplier.Multiplies) : ModularExponentiator.Powers :=
-  ModularExponentiator.pow_trimmed.spec ha ht hc hm
+    (hcmp : Comparator.Compares) (hm : Multiplier.Multiplies) (hc : Multiplier.MultipliesCyclic) :
+    ModularExponentiator.Powers :=
+  ModularExponentiator.pow_trimmed.spec ha ht hcmp hm hc
 
 end Tabai.Impl.modular

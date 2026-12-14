@@ -44,6 +44,10 @@ def _run_host_code():
         engine.sub(a, b)
         engine.mul(a, b)
     engine.mul(int_to_gpu((1 << (32 * 1700)) - 1), int_to_gpu((1 << (32 * 1800)) - 1))
+    for width in (2048, 8192):
+        a = int_to_gpu((1 << (32 * width)) - 3)
+        engine.multiplier.mul_cyclic(a, a, width)
+        engine.multiplier.by_fixed_cyclic(int_to_gpu(7), width)(a)
 
 
 def test_carry_chain_launches_follow_spec(tmp_path):

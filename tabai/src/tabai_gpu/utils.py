@@ -12,3 +12,9 @@ def int_to_gpu(n: int) -> cp.ndarray:
 
 def gpu_to_int(gpu_arr: cp.ndarray) -> int:
     return int.from_bytes(cp.asnumpy(gpu_arr).tobytes(), 'little')
+
+
+def complement(limbs: cp.ndarray, width: int) -> cp.ndarray:
+    out = cp.full(width, 0xFFFFFFFF, dtype=cp.uint32)
+    cp.invert(limbs, out=out[:len(limbs)])
+    return out

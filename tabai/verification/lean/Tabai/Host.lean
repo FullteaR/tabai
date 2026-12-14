@@ -55,6 +55,34 @@ theorem convolverFor_spec (minBits : Option Nat) (la lb m : Nat)
     · simp at h
   · simp at h
 
+def cyclicWidth (minBits : Option Nat) (la lb minWidth minTransform : Nat) : Option Nat :=
+  if isSchoolbook la lb || (convolverFor minBits la lb).isSome then none
+  else match transformLength (la + lb) with
+    | some n => if 2 * 2 ^ bitLength (minWidth - 1) < n ∧ minTransform ≤ n then some (2 ^ bitLength (minWidth - 1))
+      else none
+    | none => none
+
+theorem cyclicWidth_spec (minBits : Option Nat) (la lb minWidth minTransform w : Nat) (hm : 1 ≤ minWidth)
+    (h : cyclicWidth minBits la lb minWidth minTransform = some w) :
+    minWidth ≤ w ∧ w.isPowerOfTwo ∧ isSchoolbook la lb = false ∧ convolverFor minBits la lb = none ∧
+      ∃ n, transformLength (la + lb) = some n ∧ 2 * w < n := by
+  unfold cyclicWidth at h
+  split at h
+  · simp at h
+  · next hs =>
+    simp only [Bool.or_eq_true, not_or, Bool.not_eq_true, Option.isSome_eq_false_iff] at hs
+    split at h
+    · next n hn =>
+      split at h
+      · next hlt =>
+        simp only [Option.some.injEq] at h
+        subst h
+        have := lt_two_pow_bitLength (minWidth - 1)
+        refine ⟨by omega, ⟨_, rfl⟩, by simpa using hs.1, ?_, n, hn, hlt.1⟩
+        exact Option.isNone_iff_eq_none.mp (by simpa using hs.2)
+      · simp at h
+    · simp at h
+
 structure Offset where
   addend : List Nat
   shift : Nat
@@ -139,6 +167,63 @@ theorem cut_spec (l : List Nat) (last : Int) (h : ∀ i, last < i → ∀ d, l[i
 
 def OffsetFits (o : Option Offset) (n : Nat) : Prop :=
   ∀ o', o = some o' → IsLimbs o'.addend ∧ o'.minusAt.getD n ≤ n
+
+def complementLimbs (l : List Nat) (w : Nat) : List Nat :=
+  l.map (fun d => B - 1 - d) ++ List.replicate (w - l.length) (B - 1)
+
+theorem val_complement_map (l : List Nat) (h : IsLimbs l) :
+    val (l.map (fun d => B - 1 - d)) + val l + 1 = B ^ l.length := by
+  induction l with
+  | nil => simp [val]
+  | cons d l ih =>
+    have hd : d < B := h d (by simp)
+    have ih' := ih (fun x hx => h x (by simp [hx]))
+    simp only [List.map_cons, val, List.length_cons, Nat.pow_succ]
+    have : (B - 1 - d) + d + 1 = B := by omega
+    generalize val (l.map (fun d => B - 1 - d)) = u at ih' ⊢
+    generalize val l = v at ih' ⊢
+    rw [← ih', Nat.mul_comm (u + v + 1) B]
+    rw [Nat.mul_add, Nat.mul_add, Nat.mul_one]
+    omega
+
+theorem val_replicate_top (k : Nat) : val (List.replicate k (B - 1)) + 1 = B ^ k := by
+  induction k with
+  | zero => simp [val]
+  | succ k ih =>
+    have hB : 1 ≤ B := by unfold B; exact Nat.one_le_two_pow
+    rw [List.replicate_succ, val, Nat.pow_succ, ← ih, Nat.add_mul, Nat.one_mul, Nat.mul_comm]
+    generalize val (List.replicate k (B - 1)) = v
+    generalize v * B = x
+    omega
+
+theorem complementLimbs_spec (l : List Nat) (w : Nat) (h : IsLimbs l) (hw : l.length ≤ w) :
+    (complementLimbs l w).length = w ∧ IsLimbs (complementLimbs l w) ∧
+      val (complementLimbs l w) + val l + 1 = B ^ w := by
+  have hB : 1 ≤ B := by unfold B; exact Nat.one_le_two_pow
+  refine ⟨by simp [complementLimbs]; omega, ?_, ?_⟩
+  · intro d hd
+    simp only [complementLimbs, List.mem_append, List.mem_map, List.mem_replicate] at hd
+    omega
+  · have hm := val_complement_map l h
+    have hr := val_replicate_top (w - l.length)
+    unfold complementLimbs
+    rw [val_append, List.length_map]
+    have hsplit : B ^ w = B ^ l.length * B ^ (w - l.length) := by rw [← Nat.pow_add]; congr 1; omega
+    rw [hsplit]
+    generalize val (l.map (fun d => B - 1 - d)) = u at hm ⊢
+    generalize val (List.replicate (w - l.length) (B - 1)) = r at hr ⊢
+    generalize B ^ l.length = X at hm ⊢
+    generalize B ^ (w - l.length) = Y at hr ⊢
+    subst hm hr
+    rw [Nat.mul_add, Nat.add_mul, Nat.mul_one]
+    omega
+
+def CyclicOffset (o : Option Offset) (w : Nat) : Prop :=
+  ∀ o', o = some o' → IsLimbs o'.addend ∧ o'.addend.length ≤ 2 * w ∧ o'.shift < w ∧ o'.minusAt = none
+
+def cyclicOffsetValue : Option Offset → Nat
+  | none => 0
+  | some o => val o.addend * B ^ o.shift
 
 def colsValue : List Nat → Nat
   | [] => 0

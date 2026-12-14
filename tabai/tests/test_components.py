@@ -85,6 +85,54 @@ def test_multiplier_matches_model(engine):
                         _assert_product(fixed(a, offset), a, b, n, offset)
 
 
+def _cyclic_bound(width):
+    return ((1 << 32) - 1) << (32 * (width - 1))
+
+
+def _cyclic_offsets(rng, width):
+    addend = _array([rng.choice((0xFFFFFFFF, rng.getrandbits(32))) for _ in range(rng.randrange(1, 2 * width + 1))])
+    return [None, Offset(addend), Offset(addend, shift=rng.randrange(0, width)), Offset(_array([0xFFFFFFFF] * width)),
+            Offset(_array([0xFFFFFFFF] * (2 * width)), shift=width - 1)]
+
+
+def _cyclic_operands(rng, width):
+    values = [0, 1, 2**(32 * width) - 1, 2**(32 * width) - 2, rng.getrandbits(32 * width)]
+    return values + [rng.getrandbits(32 * rng.randrange(1, width + 1))]
+
+
+def _check_cyclic(rng, mul_cyclic, by_fixed_cyclic, widths):
+    checked = 0
+    for width in widths:
+        modulus = (1 << (32 * width)) - 1
+        for x in _cyclic_operands(rng, width):
+            for y in _cyclic_operands(rng, width):
+                a = _padded(x, width) if rng.randrange(2) else int_to_gpu(x)
+                b = int_to_gpu(y)
+                fixed = by_fixed_cyclic(b, width)
+                for offset in _cyclic_offsets(rng, width):
+                    addend, length, shift, _ = offset_args(offset, a, width)
+                    expected = (x * y + (gpu_to_int(addend[:length]) << (32 * shift))) % modulus
+                    if expected >= _cyclic_bound(width):
+                        continue
+                    for result in (mul_cyclic(a, b, width, offset), fixed(a, offset)):
+                        assert len(result) == width and gpu_to_int(result) == expected, (width, x == y)
+                    checked += 1
+                    if x == y:
+                        result = mul_cyclic(a, a, width, offset)
+                        assert len(result) == width and gpu_to_int(result) == expected, width
+    assert checked > 0
+
+
+def test_multiplier_cyclic_matches_model(engine):
+    multiplier = engine.multiplier
+    _check_cyclic(random.Random(8), multiplier.mul_cyclic, multiplier.by_fixed_cyclic, [1, 2, 64, 2048, 4096])
+
+
+def test_ntt_multiplier_cyclic_matches_model(engine):
+    ntt = engine.multiplier.ntt
+    _check_cyclic(random.Random(9), ntt.mul_cyclic, ntt.by_fixed_cyclic, [1, 2, 4, 16, 512, 2048, 8192])
+
+
 def test_schoolbook_matches_model(engine):
     _check_multiplication(random.Random(1), engine.multiplier.schoolbook.mul, [1, 2, 7, 300, 1300])
 
@@ -186,3 +234,32 @@ def test_column_reducer_matches_model(engine):
                     assert gpu_to_int(result) == expected, (n_cols, fill, n)
                     limbs, zero = engine.chain.trim(result)
                     assert gpu_to_int(limbs) == expected % (1 << 32 * n)
+
+
+def test_cyclic_reducer_matches_model(engine):
+    rng = random.Random(10)
+    for width in (1, 2, 4, 32, 512, 4096):
+        n_cols = 2 * width
+        modulus = (1 << (32 * width)) - 1
+        for fill in ("max", "random", "sparse", "ones", "zero"):
+            if fill == "max":
+                c = [2**64 - 1] * n_cols
+            elif fill == "random":
+                c = [rng.getrandbits(64) for _ in range(n_cols)]
+            elif fill == "sparse":
+                c = [rng.choice((0, 0, 2**64 - 1, rng.getrandbits(64))) for _ in range(n_cols)]
+            elif fill == "ones":
+                c = [0xFFFF] * n_cols
+            else:
+                c = [0] * n_cols
+            columns = cp.asarray(np.array(c, dtype=np.uint64))
+            total = sum(x << (16 * i) for i, x in enumerate(c))
+            for offset in _cyclic_offsets(rng, width):
+                addend, length, shift, _ = offset_args(offset, columns, width)
+                expected = (total + (gpu_to_int(addend[:length]) << (32 * shift))) % modulus
+                if expected >= _cyclic_bound(width):
+                    continue
+                result = engine.reducer.reduce_cyclic(columns, n_cols, offset)
+                assert len(result) == width and gpu_to_int(result) == expected, (width, fill)
+                limbs, zero = engine.chain.trim(result)
+                assert gpu_to_int(limbs) == expected and zero == (expected == 0)

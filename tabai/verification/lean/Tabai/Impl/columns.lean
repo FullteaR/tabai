@@ -1,4 +1,5 @@
 import Tabai.Host
+import Tabai.Cyclic
 import Tabai.Impl.carry
 
 namespace Tabai.Impl.columns
@@ -103,8 +104,68 @@ theorem join_limb_sums.bound (u u' : Nat) (hu : u < 7 * 2 ^ 32) (hu' : u' < 7 * 
   omega
 
 theorem ColumnReducer.reduce.spec : ColumnReducer.Reduces := Tested.test_components.test_column_reducer_matches_model
-theorem ColumnReducer.«__init__».spec : ColumnReducer.Reduces :=
-  Tested.test_components.test_column_reducer_matches_model
 theorem columns_to_limbs.spec : ColumnReducer.Reduces := Tested.test_components.test_column_reducer_matches_model
+
+end Tabai.Impl.columns
+
+namespace Tabai.Impl.columns
+
+open Tabai.Impl.carry
+
+opaque wrapped_limb_sum : List Nat → Nat → Nat → Nat
+opaque wrapped_offset_limb : List Nat → Nat → Nat → Nat → Nat → Nat
+opaque ColumnReducer.reduce_cyclic : List Nat → Nat → Option Offset → List Nat
+
+def WrappedSums : Prop :=
+  (∀ c w, 1 ≤ w → w.isPowerOfTwo → Columns c (2 * w) →
+    (∀ j, j < w → wrapped_limb_sum c (2 * w) j < 5 * 2 ^ 32) ∧
+      sumLimbs (wrapped_limb_sum c (2 * w)) w % (B ^ w - 1) = colsValue (c.take (2 * w)) % (B ^ w - 1)) ∧
+    ∀ addend len shift w, w.isPowerOfTwo → len ≤ addend.length → len ≤ 2 * w → shift < w → IsLimbs addend →
+      (∀ j, j < w → wrapped_offset_limb addend len shift w j < 2 * 2 ^ 32) ∧
+        sumLimbs (wrapped_offset_limb addend len shift w) w % (B ^ w - 1)
+          = val (addend.take len) * B ^ shift % (B ^ w - 1)
+
+def cyclicValue (c : List Nat) (w : Nat) (o : Option Offset) : Nat :=
+  (colsValue (c.take (2 * w)) + cyclicOffsetValue o) % (B ^ w - 1)
+
+def ColumnReducer.ReducesCyclic : Prop := ∀ c w o, 1 ≤ w → w.isPowerOfTwo → Columns c (2 * w) →
+  CyclicOffset o w → cyclicValue c w o < (B - 1) * B ^ (w - 1) →
+    Fits (ColumnReducer.reduce_cyclic c (2 * w) o) w (cyclicValue c w o) ∧
+      CarryChain.Latest (ColumnReducer.reduce_cyclic c (2 * w) o)
+
+end Tabai.Impl.columns
+
+axiom Tested.test_device_functions.test_wrapped_sums_match_model : Tabai.Impl.columns.WrappedSums
+axiom Tested.test_components.test_cyclic_reducer_matches_model : Tabai.Impl.columns.ColumnReducer.ReducesCyclic
+
+namespace Tabai.Impl.columns
+
+theorem wrapped_limb_sum.spec : WrappedSums := Tested.test_device_functions.test_wrapped_sums_match_model
+theorem wrapped_offset_limb.spec : WrappedSums := Tested.test_device_functions.test_wrapped_sums_match_model
+
+theorem wrapped_limb_sum.bound (c : List Nat) (w j : Nat) (addend : List Nat) (len shift : Nat) (hw : 1 ≤ w)
+    (hp : w.isPowerOfTwo) (hc : Columns c (2 * w)) (hlen : len ≤ addend.length) (h2 : len ≤ 2 * w)
+    (hs : shift < w) (ha : IsLimbs addend) (hj : j < w) :
+    wrapped_limb_sum c (2 * w) j + wrapped_offset_limb addend len shift w j < 7 * 2 ^ 32 := by
+  have h1 := (wrapped_limb_sum.spec.1 c w hw hp hc).1 j hj
+  have h2 := (wrapped_offset_limb.spec.2 addend len shift w hp hlen h2 hs ha).1 j hj
+  omega
+
+theorem cyclic_columns_to_limbs.wraps (s : Nat → Nat) (w : Nat) (hw : 1 ≤ w) (hs : ∀ j, j < w → s j ≤ B + 5)
+    (hr : sumLimbs s w % (B ^ w - 1) < (B - 1) * B ^ (w - 1)) :
+    (sumLimbs s w % B ^ w + Tabai.Cyclic.flag (sumLimbs s w) w) % B ^ w = sumLimbs s w % (B ^ w - 1) :=
+  Tabai.Cyclic.wrap_spec _ _ hw (Tabai.Cyclic.sum_bound s w hw hs) hr
+
+theorem cyclic_columns_to_limbs.limb_bound (u u' : Nat) (hu : u < 7 * 2 ^ 32) (hu' : u' < 7 * 2 ^ 32) :
+    join_limb_sums u u' ≤ B + 5 := by
+  rw [join_limb_sums.spec.2.2.2 u u' (by unfold W; omega) (by unfold W; omega), Tabai.Cyclic.B_eq]
+  omega
+
+theorem cyclic_columns_to_limbs.spec : ColumnReducer.ReducesCyclic :=
+  Tested.test_components.test_cyclic_reducer_matches_model
+theorem ColumnReducer.reduce_cyclic.spec : ColumnReducer.ReducesCyclic :=
+  Tested.test_components.test_cyclic_reducer_matches_model
+theorem ColumnReducer.«__init__».spec : ColumnReducer.Reduces ∧ ColumnReducer.ReducesCyclic :=
+  ⟨Tested.test_components.test_column_reducer_matches_model, Tested.test_components.test_cyclic_reducer_matches_model⟩
 
 end Tabai.Impl.columns

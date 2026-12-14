@@ -89,6 +89,17 @@ class NTTMultiplier:
         fb = self._transform(Scratch(), b, n)
         return lambda a, offset=None: self._mul_transformed(a, fb, n, n_limbs, offset)
 
+    # Not mod B^width: a transform of length 2 width wraps the columns at B^width = 1, so
+    # the cyclic products return (a * b + offset) mod (B^width - 1).
+    def mul_cyclic(self, a, b, width, offset=None):
+        fb = None if a is b else self._transform(self._b, b, 2 * width)
+        return self._reducer.reduce_cyclic(self._convolve(a, fb, 2 * width), 2 * width, offset)
+
+    def by_fixed_cyclic(self, b, width):
+        fb = self._transform(Scratch(), b, 2 * width)
+        return lambda a, offset=None: self._reducer.reduce_cyclic(
+            self._convolve(a, fb, 2 * width), 2 * width, offset)
+
     @staticmethod
     def _transform_length(n_limbs):
         n = 1 << (2 * n_limbs - 2).bit_length()
@@ -104,9 +115,12 @@ class NTTMultiplier:
         return transformed
 
     def _mul_transformed(self, a, fb, n, n_limbs, offset):
+        return self._reducer.reduce(self._convolve(a, fb, n), n, n_limbs, offset)
+
+    def _convolve(self, a, fb, n):
         columns = self._a.get(n)
         self._ntt.multiply(columns, fb, pow(n, -1, P), n, a)
-        return self._reducer.reduce(columns, n, n_limbs, offset)
+        return columns
 
 
 class Multiplier:
@@ -119,6 +133,15 @@ class Multiplier:
     def mul(self, a, b, n_limbs=None, offset=None):
         if n_limbs is None:
             n_limbs = len(a) + len(b)
+        # Not the whole operands: their limbs from n_limbs up do not change the product
+        # mod B^n_limbs, and a long one would set the transform length.
+        square = a is b
+        if len(a) > n_limbs:
+            a = a[:n_limbs]
+        if square:
+            b = a
+        elif len(b) > n_limbs:
+            b = b[:n_limbs]
         if self._is_schoolbook(len(a), len(b)):
             return self.schoolbook.mul(a, b, n_limbs, offset)
         convolver = self._convolver_for(len(a), len(b))
@@ -132,6 +155,24 @@ class Multiplier:
                 or self._convolver_for(len_a, len(b)) is not None):
             return lambda a, offset=None: self.mul(a, b, n_limbs, offset)
         return self.ntt.by_fixed(b, len_a, n_limbs)
+
+    # Not cyclic where its transform would not be shorter than that of the la by lb
+    # product, nor in place of the schoolbook kernel, whose cost follows the limbs it
+    # computes, nor on several GPUs, whose convolution is not cyclic, nor below the
+    # caller's min_transform.
+    @classmethod
+    def cyclic_width(cls, la, lb, min_width, min_transform):
+        if cls._is_schoolbook(la, lb) or cls._convolver_for(la, lb) is not None:
+            return None
+        n = NTTMultiplier._transform_length(la + lb)
+        width = 1 << (min_width - 1).bit_length()
+        return width if 2 * width < n and n >= min_transform else None
+
+    def mul_cyclic(self, a, b, width, offset=None):
+        return self.ntt.mul_cyclic(a, b, width, offset)
+
+    def by_fixed_cyclic(self, b, width):
+        return self.ntt.by_fixed_cyclic(b, width)
 
     @staticmethod
     def _is_schoolbook(la, lb):

@@ -942,6 +942,42 @@ class TestDivmodNewtonPath:
         assert gpu_to_int(r) == 0
 
 
+    @pytest.mark.parametrize("b_limbs,q_limbs", [
+        (8192, 8192), (8192, 8191), (8193, 8192), (8191, 8193), (6000, 2100), (2100, 6000), (4097, 30000),
+        (32768, 32768), (32768, 32767), (32769, 32768), (40000, 20000), (20000, 40000), (60000, 33000),
+    ], ids=lambda v: f"{v}")
+    def test_remainder_range(self, calc, b_limbs, q_limbs):
+        rng = random.Random(b_limbs * 31 + q_limbs)
+        b = rng.getrandbits(32 * b_limbs) | 1 << (32 * b_limbs - 1)
+        for top in (rng.getrandbits(32 * q_limbs) | 1 << (32 * q_limbs - 1), (1 << 32 * q_limbs) - 1):
+            for r in (0, 1, b - 1, b // 2):
+                q, rem = calc.divmod(int_to_gpu(top * b + r), int_to_gpu(b))
+                assert gpu_to_int(q) == top
+                assert gpu_to_int(rem) == r
+
+    # Not only the planned count: any count must divide, and at these sizes the planner
+    # picks few blocks.
+    @pytest.mark.parametrize("blocks", [1, 2, 3, 7, 16])
+    @pytest.mark.parametrize("a_limbs,b_limbs", [
+        (20000, 10000), (20000, 2000), (20000, 19990), (40000, 8193), (9000, 1281), (100000, 50000),
+    ], ids=lambda v: f"{v}")
+    def test_block_counts(self, calc, blocks, a_limbs, b_limbs):
+        rng = random.Random(a_limbs * 31 + b_limbs)
+        b = rng.getrandbits(32 * b_limbs) | 1 << (32 * b_limbs - 1)
+        q_limbs = a_limbs - b_limbs
+        # Not dividends with unknown quotients: a host division at these sizes takes far
+        # longer than the GPU's.  Not random quotients only: zero limbs leave blocks whose
+        # remainder is 0, and all-ones quotients give the largest block quotients.
+        top = rng.getrandbits(32 * q_limbs) | 1 << (32 * q_limbs - 1)
+        sparse = (1 << 32 * q_limbs - 1) + (1 << 32 * (q_limbs // 2)) + 1
+        full = (1 << 32 * q_limbs) - 1
+        for quotient, remainder in ((top, rng.randrange(b)), (top, 0), (full, b - 1), (sparse, 0),
+                                    (sparse, b - 1)):
+            n = quotient * b + remainder
+            q, r = calc.divider._divmod_newton(int_to_gpu(n), int_to_gpu(b), b.bit_length(), blocks)
+            assert (gpu_to_int(q), gpu_to_int(r)) == (quotient, remainder), (blocks, n.bit_length())
+
+
 class TestNewtonReciprocal:
     """NewtonReciprocal promises 0.5 <= 2^p/b - x < 4 at every step.  A small
     seed forces many Newton steps at sizes where Python can check the bound."""

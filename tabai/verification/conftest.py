@@ -18,3 +18,12 @@ def model():
     lean = LeanModel()
     yield lean
     lean.close()
+
+
+@pytest.fixture(autouse=True)
+def _release_traced_buffers():
+    # Not one trace for the whole session: the recorder keeps every traced buffer alive.
+    yield
+    fake_cupy.recorder.alive.clear()
+    fake_cupy.recorder.events.clear()
+    fake_cupy.recorder.launches.clear()
