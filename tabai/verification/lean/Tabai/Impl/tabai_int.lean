@@ -15,6 +15,8 @@ opaque _with_tabai_operand : (Int → Int → Int) → Int → Operand → Optio
 
 opaque TabaiInt.ofInt : Int → Int
 opaque TabaiInt.ofLimbs : List Nat → Int → Int
+-- Value and truth value observed after filling the caller's original array.
+opaque TabaiInt.afterSourceFill : List Nat → Int → Nat → Int × Bool
 opaque TabaiInt._from_trimmed : List Nat → Option Bool → Int → Int × Int
 opaque TabaiInt._assign : List Nat → Option Bool → Int → Int × Int
 opaque TabaiInt._is_zero : Int → Bool
@@ -74,6 +76,10 @@ axiom Tested.test_tabai_int_model.test_from_trimmed_matches_model :
 
 axiom Tested.test_tabai_int_model.test_limbs_constructor_matches_model :
     EngineCorrect → ∀ l s, IsLimbs l → Sign s → TabaiInt.ofLimbs l s = s * val l
+
+axiom Tested.test_array_input.test_constructor_snapshots_limbs :
+    ∀ l s d, IsLimbs l → Sign s → d < B →
+      TabaiInt.afterSourceFill l s d = (TabaiInt.ofLimbs l s, TabaiInt.«__bool__» (TabaiInt.ofLimbs l s))
 
 axiom Tested.test_tabai_int_model.test_compare_magnitudes_matches_model :
     EngineCorrect → ∀ x y, _compare_magnitudes (toLimbs x) (toLimbs y) = Int.sign ((x : Int) - y)
@@ -153,6 +159,13 @@ theorem TabaiInt._is_zero.spec (x : Int) : TabaiInt._is_zero x = decide (x = 0) 
 
 theorem TabaiInt.«__bool__».spec (x : Int) : TabaiInt.«__bool__» x = decide (x ≠ 0) :=
   (Tested.test_tabai_int_model.test_value_matches_model x).2.2.2.1
+
+theorem TabaiInt.«__init__».snapshot (he : EngineCorrect) (l : List Nat) (s : Int) (d : Nat)
+    (hl : IsLimbs l) (hs : Sign s) (hd : d < B) :
+    TabaiInt.afterSourceFill l s d = (s * val l, decide (s * (val l : Int) ≠ 0)) := by
+  rw [Tested.test_array_input.test_constructor_snapshots_limbs l s d hl hs hd,
+      Tested.test_tabai_int_model.test_limbs_constructor_matches_model he l s hl hs,
+      TabaiInt.«__bool__».spec]
 
 theorem TabaiInt.to_cpu.spec (x : Int) : TabaiInt.to_cpu x = x :=
   (Tested.test_tabai_int_model.test_value_matches_model x).2.1
