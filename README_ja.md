@@ -24,7 +24,7 @@ docker compose exec tabai bash
 ## 使い方
 
 ```python
-from tabai_gpu import TabaiInt
+from tabai_gpu import TabaiInt, gcd, is_coprime
 
 a = TabaiInt((1 << 4096) - 1)
 b = TabaiInt((1 << 2048) + 1)
@@ -44,10 +44,21 @@ mixed = 2 * a + 1                # Python の int をそのまま渡せる
 assert mixed > a
 assert abs(-a) == a
 
+g = gcd(TabaiInt(-84), 30)       # 入力と独立した GPU メモリに最大公約数を返す
+assert g == 6
+assert is_coprime(g, 35)         # 結果用の GPU 配列を作らず bool を返す
+assert not is_coprime(g, 15)
+assert gcd(g, 0) == 6
+
 # フェルマーテスト（素数判定）
 p = 2**11213 - 1
 assert pow(TabaiInt(3), p - 1, p) == 1
 ```
+
+`gcd` と `is_coprime` はどちらの引数にも `TabaiInt` と `int` を使えます。
+最大公約数は常に非負で、`gcd(0, 0)` は 0 です。桁数の差が大きい多倍長の
+`TabaiInt` 同士では GPU で先に剰余を取る場合があり、最終計算には CPU の
+`math.gcd` を使います。
 
 ```python
 # 複数 GPU

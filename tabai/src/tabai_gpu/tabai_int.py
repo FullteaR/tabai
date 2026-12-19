@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import functools
+import math
 import threading
 
 import cupy as cp
 
 from .core import GPUBigInt
+from .division import _DIV_NEWTON_THRESHOLD_LIMBS
 from .utils import int_to_gpu, gpu_to_int
 
 # 2048 bits are 617 digits.  Not more: Python can be set to reject integers of more than
@@ -242,3 +244,33 @@ class TabaiInt:
     @_with_tabai_operand
     def __ge__(self, other: TabaiInt | int) -> bool:
         return self._compare(other) >= 0
+
+
+def _gcd_value(a: TabaiInt | int, b: TabaiInt | int) -> int:
+    if not isinstance(a, (TabaiInt, int)) or not isinstance(b, (TabaiInt, int)):
+        raise TypeError("gcd operands must be TabaiInt or int")
+
+    # One Euclidean step on the GPU reduces the transfer for very unequal
+    # magnitudes. Finish on the host to avoid a sync per Euclidean step.
+    if isinstance(a, TabaiInt) and isinstance(b, TabaiInt):
+        x, y = a._gpu, b._gpu
+        if len(x) < len(y):
+            x, y = y, x
+        if len(y) == 1:
+            small = int(y[0])
+            return 1 if small == 1 else math.gcd(gpu_to_int(x), small)
+        if len(x) > max(_DIV_NEWTON_THRESHOLD_LIMBS, 2 * len(y)):
+            x = _get_engine().divmod(x, y)[1]
+        return math.gcd(gpu_to_int(x), gpu_to_int(y))
+    return math.gcd(a.to_cpu() if isinstance(a, TabaiInt) else a,
+                    b.to_cpu() if isinstance(b, TabaiInt) else b)
+
+
+def gcd(a: TabaiInt | int, b: TabaiInt | int) -> TabaiInt:
+    """Return the nonnegative GCD in a fresh GPU buffer, including gcd(0, 0) = 0."""
+    return TabaiInt(_gcd_value(a, b))
+
+
+def is_coprime(a: TabaiInt | int, b: TabaiInt | int) -> bool:
+    """Test whether the GCD is one without allocating a GPU result."""
+    return _gcd_value(a, b) == 1

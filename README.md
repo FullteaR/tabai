@@ -24,7 +24,7 @@ docker compose exec tabai bash
 ## Usage
 
 ```python
-from tabai_gpu import TabaiInt
+from tabai_gpu import TabaiInt, gcd, is_coprime
 
 a = TabaiInt((1 << 4096) - 1)
 b = TabaiInt((1 << 2048) + 1)
@@ -44,10 +44,21 @@ mixed = 2 * a + 1                # Python ints are accepted directly
 assert mixed > a
 assert abs(-a) == a
 
+g = gcd(TabaiInt(-84), 30)       # a TabaiInt with its own GPU buffer
+assert g == 6
+assert is_coprime(g, 35)         # a bool, with no GPU result buffer
+assert not is_coprime(g, 15)
+assert gcd(g, 0) == 6
+
 # Fermat primality test
 p = 2**11213 - 1
 assert pow(TabaiInt(3), p - 1, p) == 1
 ```
+
+Both `gcd` and `is_coprime` accept `TabaiInt` or `int` in either position.
+The GCD is nonnegative and `gcd(0, 0)` is zero. For two large `TabaiInt` values
+of very different lengths, the functions may first take a remainder on the GPU.
+Both finish with `math.gcd` on the CPU.
 
 ```python
 # Multiple GPUs

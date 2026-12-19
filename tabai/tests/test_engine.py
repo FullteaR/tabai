@@ -122,3 +122,17 @@ def test_compare_matches_model(engine):
         result = engine.compare(cp.asarray(np.array(a, dtype=np.uint32)),
                                 cp.asarray(np.array(b, dtype=np.uint32)))
         assert result == (x > y) - (x < y)
+
+
+def test_gcd_large_unequal_operands():
+    from tabai_gpu import TabaiInt, gcd, is_coprime
+
+    factor = (1 << 521) - 1
+    for offset in (0, 1):
+        x = -(factor * (1 << 41000) + offset)
+        a, b = TabaiInt(x), TabaiInt(factor)
+        result = gcd(a, b)
+        assert result.to_cpu() == (factor if offset == 0 else 1)
+        assert is_coprime(b, a) is (offset == 1)
+        result._gpu.fill(0)
+        assert (a.to_cpu(), b.to_cpu()) == (x, factor)
