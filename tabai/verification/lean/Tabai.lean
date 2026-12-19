@@ -19,6 +19,7 @@ import Tabai.Impl.carry
 import Tabai.Impl.columns
 import Tabai.Impl.core
 import Tabai.Impl.division
+import Tabai.Impl.gcd
 import Tabai.Impl.goldilocks
 import Tabai.Impl.limbs
 import Tabai.Impl.modular
