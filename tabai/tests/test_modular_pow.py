@@ -53,7 +53,7 @@ def test_exponent_one_skips_power_engine(on_gpu, monkeypatch):
             assert pow(TabaiInt(base), 1, m).to_cpu() == pow(base, 1, m)
 
 
-@pytest.mark.parametrize("n_limbs", [1, 2, 3, 16, 64])
+@pytest.mark.parametrize("n_limbs", [1, 2, 3, 16, 64, 2048, 3000])
 @pytest.mark.parametrize("top_limb", [1, 2**31, 2**32 - 17, 2**32 - 16, 2**32 - 1])
 def test_residue_bound(on_gpu, n_limbs, top_limb):
     """Products of residues below (1 + 2^-29) m stay below it, at the largest inputs."""
@@ -71,6 +71,23 @@ def test_residue_bound(on_gpu, n_limbs, top_limb):
                                             residues.pad(int_to_gpu(y))))
                 assert z % m == x * y % m
                 assert z << 29 < m * (2**29 + 1)
+
+
+# Not in test_residue_bound: checking all its products on the host takes minutes at the
+# smallest width whose reduction is cyclic.
+@pytest.mark.parametrize("top_limb", [1, 2**32 - 1])
+def test_cyclic_residue_bound(on_gpu, top_limb):
+    calc = GPUBigInt()
+    n_limbs = 32768
+    rng = random.Random(top_limb)
+    m = top_limb << 32 * (n_limbs - 1) | rng.getrandbits(32 * (n_limbs - 1))
+    residues = BarrettResidues(calc.adder, calc.multiplier, calc.divider._reciprocal,
+                               int_to_gpu(m), m.bit_length())
+    largest = m + (m - 1 >> 29)
+    for x, y in ((largest, largest), (m - 1, rng.randrange(m)), (rng.randrange(m), largest)):
+        z = gpu_to_int(residues.mul(residues.pad(int_to_gpu(x)), residues.pad(int_to_gpu(y))))
+        assert z % m == x * y % m
+        assert z << 29 < m * (2**29 + 1)
 
 
 _HOST_BITS = 32 * modular._MODPOW_HOST_MAX_LIMBS

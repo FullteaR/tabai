@@ -1,3 +1,4 @@
+import itertools
 import random
 
 import cupy as cp
@@ -6,7 +7,7 @@ import numpy as np
 from ntt_parts import SpecNTT, reference
 from spec_parts import SpecParts, offset_value, value
 from tabai_gpu import goldilocks, multiplication
-from tabai_gpu.columns import Offset
+from tabai_gpu.columns import Offset, offset_args
 from tabai_gpu.multiplication import Multiplier, NTTMultiplier
 from tabai_gpu.runtime import Scratch
 from tabai_gpu.utils import int_to_gpu
@@ -52,6 +53,28 @@ def test_convolver_for_matches_model(model):
             multiplication._sharded_convolver.reset(token)
 
 
+def test_cyclic_width_matches_model(model):
+    rng = random.Random(6)
+    sizes = [0, 1, 1280, 1281, 1664, 1665, 2048, 2049, 4096, 5000, 16384, 16385, 32768, 32769, 65536, 65537,
+             1 << 20, 1 << 30]
+    cases = [(la, lb, mw) for la in sizes for lb in sizes for mw in {1, la or 1, max(la, lb, 1), la + lb + 1, 2 * max(la, lb) + 1}]
+    cases += [(rng.randrange(1, 9000), rng.randrange(1, 9000), rng.randrange(1, 20000)) for _ in range(1000)]
+    cases += [(rng.randrange(1, 70000), rng.randrange(1, 70000), rng.randrange(1, 140000)) for _ in range(1000)]
+    for min_bits in (None, 64, 64_000_000):
+        token = multiplication._sharded_convolver.set(None if min_bits is None else _Convolver(min_bits))
+        try:
+            for (la, lb, min_width), min_transform in itertools.product(cases, (1, 1 << 17, 1 << 18, 1 << 31)):
+                try:
+                    found = Multiplier.cyclic_width(la, lb, min_width, min_transform)
+                    python = "none" if found is None else str(found)
+                except ValueError:
+                    python = "none"
+                assert python == model("cyclic_width", min_bits, la, lb, min_width, min_transform), \
+                    (min_bits, la, lb, min_width, min_transform)
+        finally:
+            multiplication._sharded_convolver.reset(token)
+
+
 def _product_check(launches, result, a, b, n, offset):
     assert len(result) == n and result is launches.latest
     expected = (value(a) * value(b) + offset_value(offset, a, n)) % (1 << 32 * n)
@@ -84,6 +107,49 @@ def test_ntt_multiplier_matches_model():
             square_length = NTTMultiplier._transform_length(len(a) + len(a))
             _product_check(parts.launches, multiplier._mul_transformed(a, None, square_length, len(a) + len(a), None),
                            a, a, len(a) + len(a), None)
+
+
+def _cyclic_expected(a, b, width, offset):
+    addend, length, shift, _ = offset_args(offset, a, width)
+    x = (value(a) * value(b) + (value(addend[:length]) << 32 * shift)) % ((1 << 32 * width) - 1)
+    return None if x >= ((1 << 32) - 1) << 32 * (width - 1) else x
+
+
+def _cyclic_check(launches, mul, a, b, width, offset):
+    expected = _cyclic_expected(a, b, width, offset)
+    if expected is not None:
+        result = mul(a, offset)
+        assert len(result) == width and result is launches.latest
+        assert value(result) == expected, (len(a), len(b), width)
+
+
+def test_ntt_multiplier_cyclic_matches_model():
+    rng = random.Random(5)
+    parts = SpecParts()
+    multiplier = NTTMultiplier(parts.reducer, SpecNTT())
+    for width in (1, 2, 4, 32, 256):
+        n = 2 * width
+        top = (1 << 32 * width) - 1
+        values_ = [0, 1, top, top - 1, rng.getrandbits(32 * width), rng.getrandbits(32 * rng.randrange(1, width + 1))]
+        for x in values_:
+            for y in values_:
+                a, b = int_to_gpu(x), int_to_gpu(y)
+                fixed = multiplier.by_fixed_cyclic(b, width)
+                addend = cp.asarray(np.array([rng.getrandbits(32) for _ in range(rng.randrange(1, 2 * width + 1))],
+                                             dtype=np.uint32))
+                for offset in (None, Offset(addend), Offset(addend, shift=rng.randrange(0, width))):
+                    _cyclic_check(parts.launches, lambda a_, o: multiplier.mul_cyclic(a_, b, width, o), a, b, width, offset)
+                    _cyclic_check(parts.launches, fixed, a, b, width, offset)
+                    _cyclic_check(parts.launches, lambda a_, o: multiplier.mul_cyclic(a_, a_, width, o), a, a, width, offset)
+                transformed = multiplier._transform(Scratch(), b, n)
+                root, inverse = goldilocks.root_of_unity(n), goldilocks.root_of_unity(n, inverse=True)
+                scale = pow(n, goldilocks.P - 2, goldilocks.P)
+                x_chunks = reference.load([], value_list(a), n)
+                for factor in (transformed, None):
+                    columns = multiplier._convolve(a, factor, n)
+                    expected = reference.multiply(x_chunks, n, root, inverse,
+                                                  None if factor is None else value_list(factor)[:n], scale)
+                    assert value_list(columns)[:n] == expected, (width, factor is None)
 
 
 def test_mul_sharded_matches_model():

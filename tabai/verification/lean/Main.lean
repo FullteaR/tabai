@@ -40,6 +40,9 @@ def answer : List String → String
   | ["transform_length", n] => showOpt (transformLength n.toNat!)
   | ["is_schoolbook", la, lb] => if isSchoolbook la.toNat! lb.toNat! then "1" else "0"
   | ["convolver_for", minBits, la, lb] => showOpt (convolverFor (optNat minBits) la.toNat! lb.toNat!)
+  | ["cyclic_width", minBits, la, lb, minWidth, minTransform] =>
+    showOpt (cyclicWidth (optNat minBits) la.toNat! lb.toNat! minWidth.toNat! minTransform.toNat!)
+  | ["complement", l, w] => showList (complementLimbs (natList l) w.toNat!)
   | ["kernel_args", addend, shift, minusAt, n] =>
     showArgs (kernelArgs ⟨natList addend, shift.toNat!, optNat minusAt⟩ n.toNat!)
   | ["offset_args", operand, n] => showArgs (offsetArgs none (natList operand) n.toNat!)

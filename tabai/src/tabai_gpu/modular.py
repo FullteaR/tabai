@@ -2,11 +2,15 @@ import cupy as cp
 
 from .columns import Offset
 from .power import sliding_window
-from .utils import gpu_to_int, int_to_gpu
+from .utils import complement, gpu_to_int, int_to_gpu
 
 # Small moduli do not use the GPU: launching the kernels of one step takes longer than
 # the same step on the host.
 _MODPOW_HOST_MAX_LIMBS = 160
+
+# Not cyclic below this linear transform length: shorter transforms take about as long
+# as ones of half the length, so the launch of the wrap would only add.
+_MODPOW_CYCLIC_MIN_TRANSFORM = 1 << 17
 
 
 class ModularExponentiator:
@@ -56,8 +60,19 @@ class BarrettResidues:
             x, 2 * self._width - self._drop, self._q_start + self._width)
         # Not m itself: a - q m would need a launch for the subtraction, but a + q (-m)
         # fits into the one that computes the product.
-        minus_m = adder.sub(int_to_gpu(0), self.pad(m))
-        self._mul_minus_modulus = multiplier.by_fixed(minus_m, self._width, self._width)
+        # Not always mod B^width: mod B^w - 1, with w >= width, a - q m is
+        # a + q (B^w - 1 - m), whose transform has half the length.  It is below (1 + d) m,
+        # which is below (B - 1) B^(w - 1) both for width = n, where m < (1 - 2^-28) B^n,
+        # and for width = n + 1, and a has 2 width <= 2w limbs.
+        cyclic = multiplier.cyclic_width(self._width, self._width, self._width,
+                                         _MODPOW_CYCLIC_MIN_TRANSFORM)
+        if cyclic is None:
+            minus_m = adder.sub(int_to_gpu(0), self.pad(m))
+            mul_minus_m = multiplier.by_fixed(minus_m, self._width, self._width)
+            self._reduce = lambda q, a: mul_minus_m(q, Offset(a[:self._width]))
+        else:
+            mul_minus_m = multiplier.by_fixed_cyclic(complement(m, cyclic), cyclic)
+            self._reduce = lambda q, a: mul_minus_m(q, Offset(a))[:self._width]
 
     def pad(self, limbs):
         padded = cp.zeros(self._width, dtype=cp.uint32)
@@ -67,4 +82,4 @@ class BarrettResidues:
     def mul(self, x, y):
         a = self._multiplier.mul(x, y)
         q = self._mul_reciprocal(a[self._drop:])[self._q_start:]
-        return self._mul_minus_modulus(q, Offset(a[:self._width]))
+        return self._reduce(q, a)

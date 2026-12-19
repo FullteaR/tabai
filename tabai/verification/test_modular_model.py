@@ -1,6 +1,8 @@
 import random
 
-from spec_parts import SpecParts, fits, reciprocals, value
+import pytest
+
+from spec_parts import CYCLIC_POLICIES, SpecParts, fits, reciprocals, value
 from tabai_gpu import modular
 from tabai_gpu.division import NewtonReciprocal
 from tabai_gpu.modular import BarrettResidues, ModularExponentiator
@@ -9,6 +11,9 @@ from tabai_gpu.utils import int_to_gpu
 
 def _limbs(array):
     return array.get().tolist()
+
+
+policies = pytest.mark.parametrize("cyclic", list(CYCLIC_POLICIES.values()), ids=list(CYCLIC_POLICIES))
 
 
 def _width(m):
@@ -34,12 +39,13 @@ def _reciprocal_variants(rng, parts):
     return reciprocals(rng) + [NewtonReciprocal(parts.multiplier)]
 
 
-def test_barrett_matches_model():
+@policies
+def test_barrett_matches_model(cyclic):
     rng = random.Random(0)
     for m in _moduli(rng):
         largest = ((2**29 + 1) * m - 1) // 2**29
         residues = [0, 1, m - 1, m, largest, rng.randrange(m), m + rng.randrange(largest - m + 1)]
-        parts = SpecParts()
+        parts = SpecParts(cyclic)
         for reciprocal in _reciprocal_variants(rng, parts):
             residues_of_m = BarrettResidues(parts.adder, parts.multiplier, reciprocal, int_to_gpu(m), m.bit_length())
             width = _width(m)
@@ -55,12 +61,13 @@ def test_barrett_matches_model():
                     assert _is_residue(m, value(r)) and value(r) % m == x * y % m, (m.bit_length(), x == largest, y == largest)
 
 
-def test_pow_trimmed_matches_model():
+@policies
+def test_pow_trimmed_matches_model(cyclic):
     rng = random.Random(1)
     host = modular._MODPOW_HOST_MAX_LIMBS
     moduli = [1, 2, 3, 2**32 + 15, rng.getrandbits(32 * host) | 1, 2**(32 * host) - 1] + _moduli(rng)[::3]
     for m in moduli:
-        parts = SpecParts()
+        parts = SpecParts(cyclic)
         for reciprocal in ([reciprocals(rng)[0]] if len(int_to_gpu(m)) <= host else _reciprocal_variants(rng, parts)):
             exponentiator = ModularExponentiator(parts.adder, parts.multiplier, parts.trimmer, parts.comparator,
                                                  reciprocal)

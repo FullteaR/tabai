@@ -58,3 +58,29 @@ def test_sharded_convolver_has_no_race(ranks, transfer, chunk_bytes, lengths, se
     (tmp_path / "MC.cfg").write_text(CONFIG)
     result = run_tlc(tmp_path, "MC.tla", "MC.cfg", "GpuStreams")
     assert result.kind == "ok", result.output[-3000:]
+
+
+def test_array_reuse_after_construction_has_no_race(monkeypatch, tmp_path):
+    from tabai_gpu import TabaiInt
+    from tabai_gpu.limbs import Trimmer
+
+    fake_cupy.reset()
+    # The recorder traces the kernel and sync but does not execute the kernel.
+    # For this input the last limb is known to be nonzero.
+    last_nonzero = Trimmer.last_nonzero
+
+    def trace_last_nonzero(self, limbs):
+        last_nonzero(self, limbs)
+        return len(limbs) - 1
+
+    monkeypatch.setattr(Trimmer, "last_nonzero", trace_last_nonzero)
+    source = fake_cupy.array([7, 3], dtype=fake_cupy.uint32)
+    value = TabaiInt(source, -1)
+    with fake_cupy.cuda.Stream(non_blocking=True):
+        source.fill(0)
+    observed = abs(value).to_cpu()
+    (tmp_path / "MC.tla").write_text(program_module("MC", fake_cupy.recorder.events))
+    (tmp_path / "MC.cfg").write_text(CONFIG)
+    result = run_tlc(tmp_path, "MC.tla", "MC.cfg", "GpuStreams")
+    assert result.kind == "ok", result.output[-3000:]
+    assert observed == 7 + (3 << 32)

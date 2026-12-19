@@ -90,9 +90,42 @@ class SpecAdder:
         return int_to_gpu(abs(x - y)), x == y, x < y
 
 
+def cyclic_residue(x, width):
+    return x % ((1 << 32 * width) - 1)
+
+
+def is_power_of_two(n):
+    return n >= 1 and n & (n - 1) == 0
+
+
+def cyclic_value(total, offset, operand, width):
+    assert is_power_of_two(width)
+    addend, length, shift, minus_at = offset_args(offset, operand, width)
+    assert minus_at == width and shift < width and length <= 2 * width
+    x = cyclic_residue(total + (value(addend[:length]) << 32 * shift), width)
+    # Not any residue: the wrap of the reduction is only right below (B - 1) B^(width - 1).
+    assert x < ((1 << 32) - 1) << 32 * (width - 1)
+    return x
+
+
+def _power_of_two_above(n):
+    return 1 << (n - 1).bit_length()
+
+
+# Not only the widths Multiplier.cyclic_width picks: callers may rely on no more than its
+# theorem, a power of two at least min_width, or None.
+CYCLIC_POLICIES = {
+    "linear": None,
+    "minimal": lambda la, lb, min_width: _power_of_two_above(min_width),
+    "double": lambda la, lb, min_width: 2 * _power_of_two_above(min_width),
+    "alternate": lambda la, lb, min_width: _power_of_two_above(min_width) if (la + lb + min_width) % 2 else None,
+}
+
+
 class SpecMultiplier:
-    def __init__(self, launches):
+    def __init__(self, launches, cyclic_widths=None):
         self._launches = launches
+        self._cyclic_widths = cyclic_widths
 
     def mul(self, a, b, n_limbs=None, offset=None):
         if n_limbs is None:
@@ -106,6 +139,19 @@ class SpecMultiplier:
             assert len(a) <= len_a
             return self.mul(a, b, n_limbs, offset)
         return mul
+
+    def cyclic_width(self, la, lb, min_width, min_transform):
+        assert min_width >= 1
+        width = None if self._cyclic_widths is None else self._cyclic_widths(la, lb, min_width)
+        assert width is None or (is_power_of_two(width) and min_width <= width and 2 * width < 2**31)
+        return width
+
+    def mul_cyclic(self, a, b, width, offset=None):
+        assert len(a) <= width and len(b) <= width
+        return self._launches.record(fits(cyclic_value(value(a) * value(b), offset, a, width), width))
+
+    def by_fixed_cyclic(self, b, width):
+        return lambda a, offset=None: self.mul_cyclic(a, b, width, offset)
 
 
 class SpecTrimmer:
@@ -151,11 +197,11 @@ def reciprocals(rng):
 
 
 class SpecParts:
-    def __init__(self):
+    def __init__(self, cyclic_widths=None):
         self.launches = Launches()
         self.chain = SpecChain(self.launches)
         self.adder = SpecAdder(self.launches)
-        self.multiplier = SpecMultiplier(self.launches)
+        self.multiplier = SpecMultiplier(self.launches, cyclic_widths)
         self.trimmer = SpecTrimmer()
         self.comparator = SpecComparator()
         self.reducer = SpecReducer(self.launches)
@@ -166,5 +212,13 @@ class SpecReducer:
         self._launches = launches
 
     def reduce(self, columns, n_cols, n_limbs, offset=None):
-        total = sum(int(c) << (16 * i) for i, c in enumerate(columns.get().tolist()[:n_cols]))
-        return self._launches.record(fits(total + offset_value(offset, columns, n_limbs), n_limbs))
+        return self._launches.record(fits(columns_value(columns, n_cols) + offset_value(offset, columns, n_limbs), n_limbs))
+
+    def reduce_cyclic(self, columns, n_cols, offset=None):
+        width = n_cols // 2
+        assert n_cols == 2 * width
+        return self._launches.record(fits(cyclic_value(columns_value(columns, n_cols), offset, columns, width), width))
+
+
+def columns_value(columns, n_cols):
+    return sum(int(c) << (16 * i) for i, c in enumerate(columns.get().tolist()[:n_cols]))

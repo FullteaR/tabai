@@ -2,7 +2,7 @@ import fake_cupy
 from stream_trace import Footprints
 from tlc import tla_value
 
-CHAIN_KERNELS = {"addsub", "columns_to_limbs", "schoolbook_mul"}
+CHAIN_KERNELS = {"addsub", "columns_to_limbs", "cyclic_columns_to_limbs", "schoolbook_mul"}
 
 
 class WriterHistory:

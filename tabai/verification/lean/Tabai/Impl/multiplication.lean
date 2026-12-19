@@ -225,3 +225,122 @@ theorem Multiplier.mul_sharded.square (hc : _ShardedConvolver.Convolves) (hr : C
   exact Tabai.Sharding.product_of_chunks ranks a a ha ha n o ho hr hl
 
 end Tabai.Impl.multiplication
+
+namespace Tabai.Impl.multiplication
+
+open Tabai.Impl.carry Tabai.Impl.columns Tabai.Impl.ntt Tabai.Ntt Tabai.Goldilocks
+
+opaque Multiplier.cyclic_width : Option Nat → Nat → Nat → Nat → Nat → Option Nat
+opaque Multiplier.mul_cyclic : List Nat → List Nat → Nat → Option Offset → List Nat
+opaque Multiplier.by_fixed_cyclic : List Nat → Nat → List Nat → Option Offset → List Nat
+opaque NTTMultiplier.mul_cyclic : List Nat → List Nat → Nat → Option Offset → List Nat
+opaque NTTMultiplier.by_fixed_cyclic : List Nat → Nat → List Nat → Option Offset → List Nat
+opaque NTTMultiplier._convolve : List Nat → Option (List Nat) → Nat → List Nat
+
+def cyclicProduct (a b : List Nat) (w : Nat) (o : Option Offset) : Nat :=
+  (val a * val b + cyclicOffsetValue o) % (B ^ w - 1)
+
+def CyclicArgs (a b : List Nat) (w : Nat) (o : Option Offset) : Prop :=
+  IsLimbs a ∧ IsLimbs b ∧ w.isPowerOfTwo ∧ 2 * w < 2 ^ 31 ∧ a.length ≤ w ∧ b.length ≤ w ∧ CyclicOffset o w ∧
+    cyclicProduct a b w o < (B - 1) * B ^ (w - 1)
+
+def CyclicProduct (a b : List Nat) (w : Nat) (o : Option Offset) (r : List Nat) : Prop :=
+  Fits r w (cyclicProduct a b w o) ∧ CarryChain.Latest r
+
+def MulCyclicCorrect (mul : List Nat → List Nat → Nat → Option Offset → List Nat) : Prop :=
+  ∀ a b w o, CyclicArgs a b w o → CyclicProduct a b w o (mul a b w o)
+
+def MulFixedCyclicCorrect (byFixed : List Nat → Nat → List Nat → Option Offset → List Nat) : Prop :=
+  ∀ b w a o, CyclicArgs a b w o → CyclicProduct a b w o (byFixed b w a o)
+
+def Multiplier.MultipliesCyclic : Prop :=
+  MulCyclicCorrect Multiplier.mul_cyclic ∧ MulFixedCyclicCorrect Multiplier.by_fixed_cyclic
+
+def NTTMultiplier.Convolves : Prop := ∀ a fb n, IsLimbs a → Size n → 2 * a.length ≤ n → Factor fb n →
+  n ≤ (NTTMultiplier._convolve a fb n).length ∧
+    (NTTMultiplier._convolve a fb n).take n =
+      Tabai.Ntt.multiply n (rootOfUnity n) (rootOfUnityInv n) fb (powMod n (P - 2) P) (loadAll [] (some a) n)
+
+def NTTMultiplier.CyclicCorrect : Prop :=
+  MulCyclicCorrect NTTMultiplier.mul_cyclic ∧ MulFixedCyclicCorrect NTTMultiplier.by_fixed_cyclic ∧
+    NTTMultiplier.Convolves
+
+end Tabai.Impl.multiplication
+
+axiom Tested.test_multiplication_model.test_cyclic_width_matches_model :
+    ∀ minBits la lb minWidth minTransform, 1 ≤ minWidth →
+      Tabai.Impl.multiplication.Multiplier.cyclic_width minBits la lb minWidth minTransform =
+        Tabai.cyclicWidth minBits la lb minWidth minTransform
+
+open Tabai.Impl.multiplication Tabai.Impl.ntt Tabai.Impl.columns in
+axiom Tested.test_multiplication_model.test_ntt_multiplier_cyclic_matches_model :
+    ReferenceAgrees → NTT.Forwards → NTT.Multiplies → ColumnReducer.ReducesCyclic → NTTMultiplier.CyclicCorrect
+
+open Tabai.Impl.multiplication in
+axiom Tested.test_components.test_multiplier_cyclic_matches_model : Multiplier.MultipliesCyclic
+
+open Tabai.Impl.multiplication in
+axiom Tested.test_components.test_ntt_multiplier_cyclic_matches_model :
+    MulCyclicCorrect NTTMultiplier.mul_cyclic ∧ MulFixedCyclicCorrect NTTMultiplier.by_fixed_cyclic
+
+namespace Tabai.Impl.multiplication
+
+open Tabai.Impl.ntt Tabai.Impl.columns
+
+theorem Multiplier.cyclic_width.spec (minBits : Option Nat) (la lb minWidth minTransform w : Nat)
+    (hm : 1 ≤ minWidth) (h : Multiplier.cyclic_width minBits la lb minWidth minTransform = some w) :
+    minWidth ≤ w ∧ w.isPowerOfTwo ∧ Multiplier._is_schoolbook la lb = false ∧
+      Multiplier._convolver_for minBits la lb = none ∧
+      ∃ n, transformLength (la + lb) = some n ∧ 2 * w < n := by
+  rw [Tested.test_multiplication_model.test_cyclic_width_matches_model _ _ _ _ _ hm] at h
+  rw [Tested.test_multiplication_model.test_is_schoolbook_matches_model,
+    Tested.test_multiplication_model.test_convolver_for_matches_model]
+  exact cyclicWidth_spec minBits la lb minWidth minTransform w hm h
+
+theorem Multiplier.mul_cyclic.spec : MulCyclicCorrect Multiplier.mul_cyclic :=
+  Tested.test_components.test_multiplier_cyclic_matches_model.1
+theorem Multiplier.by_fixed_cyclic.spec : MulFixedCyclicCorrect Multiplier.by_fixed_cyclic :=
+  Tested.test_components.test_multiplier_cyclic_matches_model.2
+theorem NTTMultiplier.mul_cyclic.spec : MulCyclicCorrect NTTMultiplier.mul_cyclic :=
+  Tested.test_components.test_ntt_multiplier_cyclic_matches_model.1
+theorem NTTMultiplier.by_fixed_cyclic.spec : MulFixedCyclicCorrect NTTMultiplier.by_fixed_cyclic :=
+  Tested.test_components.test_ntt_multiplier_cyclic_matches_model.2
+
+theorem NTTMultiplier.mul_cyclic.composed (hf : NTT.Forwards) (hm : NTT.Multiplies)
+    (hr : ColumnReducer.ReducesCyclic) : MulCyclicCorrect NTTMultiplier.mul_cyclic :=
+  (Tested.test_multiplication_model.test_ntt_multiplier_cyclic_matches_model
+    Tested.test_ntt_model.test_reference_matches_lean_model hf hm hr).1
+theorem NTTMultiplier.by_fixed_cyclic.composed (hf : NTT.Forwards) (hm : NTT.Multiplies)
+    (hr : ColumnReducer.ReducesCyclic) : MulFixedCyclicCorrect NTTMultiplier.by_fixed_cyclic :=
+  (Tested.test_multiplication_model.test_ntt_multiplier_cyclic_matches_model
+    Tested.test_ntt_model.test_reference_matches_lean_model hf hm hr).2.1
+theorem NTTMultiplier._convolve.spec (hf : NTT.Forwards) (hm : NTT.Multiplies)
+    (hr : ColumnReducer.ReducesCyclic) : NTTMultiplier.Convolves :=
+  (Tested.test_multiplication_model.test_ntt_multiplier_cyclic_matches_model
+    Tested.test_ntt_model.test_reference_matches_lean_model hf hm hr).2.2
+
+end Tabai.Impl.multiplication
+
+namespace Tabai.Impl.multiplication
+
+def Multiplier.WidthsCyclic : Prop := ∀ minBits la lb minWidth minTransform w, 1 ≤ minWidth →
+  Multiplier.cyclic_width minBits la lb minWidth minTransform = some w →
+    minWidth ≤ w ∧ w.isPowerOfTwo ∧ 2 * w < 2 ^ 31
+
+theorem Multiplier.cyclic_width.widths : Multiplier.WidthsCyclic := by
+  intro minBits la lb minWidth minTransform w hm h
+  obtain ⟨hle, hpow, hs, -, n, hn, hlt⟩ := Multiplier.cyclic_width.spec minBits la lb minWidth minTransform w hm h
+  rw [Tested.test_multiplication_model.test_is_schoolbook_matches_model] at hs
+  have hpos : 1 ≤ la + lb := by
+    unfold isSchoolbook at hs
+    simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hs
+    omega
+  exact ⟨hle, hpow, by have := (transformLength_spec (la + lb) n hpos hn).2.2.2; omega⟩
+
+def Multiplier.Multiplication : Prop := Multiplier.Multiplies ∧ Multiplier.MultipliesCyclic ∧ Multiplier.WidthsCyclic
+
+theorem Multiplier.cyclic_width.multiplication (hm : Multiplier.Multiplies) (hc : Multiplier.MultipliesCyclic) :
+    Multiplier.Multiplication :=
+  ⟨hm, hc, Multiplier.cyclic_width.widths⟩
+
+end Tabai.Impl.multiplication

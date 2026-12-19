@@ -122,3 +122,49 @@ def test_limb_sums_match_model():
             shift = rng.randrange(0, n_limbs + 1)
             minus_at = rng.choice((n_limbs, 0, rng.randrange(0, n_limbs + 1)))
             _check_limb_sums(c, n_cols, addend, len_addend, shift, minus_at, n_limbs, joins)
+
+
+_wrapped_sums_harness = cp.RawKernel(columns._cyclic_columns_to_limbs_kernel.code + r'''
+extern "C" __global__
+void wrapped_sums_harness(const unsigned long long* c, int n_cols,
+                          const unsigned int* addend, int len_addend, int shift,
+                          unsigned long long* sums, unsigned long long* offsets)
+{
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int width = n_cols / 2;
+    if (j < width) {
+        sums[j] = wrapped_limb_sum(c, n_cols, j);
+        offsets[j] = wrapped_offset_limb(addend, len_addend, shift, width, j);
+    }
+}
+''', 'wrapped_sums_harness')
+
+
+def test_wrapped_sums_match_model():
+    rng = random.Random(2)
+    for width in (1, 2, 4, 8, 64, 1024):
+        n_cols = 2 * width
+        modulus = (1 << (32 * width)) - 1
+        for fill in ("max", "random", "sparse"):
+            if fill == "max":
+                c = [2**64 - 1] * n_cols
+            elif fill == "random":
+                c = [rng.getrandbits(64) for _ in range(n_cols)]
+            else:
+                c = [rng.choice((0, 0, 2**64 - 1, rng.getrandbits(64))) for _ in range(n_cols)]
+            for len_addend in sorted({0, 1, width, 2 * width, rng.randrange(0, 2 * width + 1)}):
+                addend = [rng.choice((2**32 - 1, rng.getrandbits(32))) for _ in range(len_addend + rng.randrange(0, 2))]
+                for shift in sorted({0, width - 1, rng.randrange(0, width)}):
+                    sums = cp.empty(width, dtype=cp.uint64)
+                    offsets = cp.empty(width, dtype=cp.uint64)
+                    _launch(_wrapped_sums_harness, width, _u64(c), np.int32(n_cols),
+                            cp.asarray(np.array(addend or [0], dtype=np.uint32)), np.int32(len_addend),
+                            np.int32(shift), sums, offsets)
+                    sums = sums.get().tolist()
+                    assert all(s < 5 * 2**32 for s in sums)
+                    assert (sum(s << (32 * j) for j, s in enumerate(sums)) % modulus
+                            == sum(x << (16 * i) for i, x in enumerate(c)) % modulus), (width, fill)
+                    offsets = offsets.get().tolist()
+                    assert all(o < 2 * 2**32 for o in offsets)
+                    expected = (sum(d << (32 * i) for i, d in enumerate(addend[:len_addend])) << (32 * shift)) % modulus
+                    assert sum(o << (32 * j) for j, o in enumerate(offsets)) % modulus == expected, (width, shift)

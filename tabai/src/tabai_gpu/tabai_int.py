@@ -50,9 +50,17 @@ def _with_tabai_operand(method):
 
 
 class TabaiInt:
+    """An integer built from a Python int or a snapshot of low-to-high uint32 limbs."""
+
     def __init__(self, value: int | cp.ndarray, sign: int = 1):
         if isinstance(value, cp.ndarray):
-            gpu, zero = _get_engine().trim(value)
+            if value.dtype != cp.uint32:
+                raise TypeError("TabaiInt limbs must have dtype uint32")
+            if len(value.shape) != 1:
+                raise ValueError("TabaiInt limbs must be one-dimensional")
+            # Trim can return a view. Snapshot first so the kernel also sees
+            # contiguous limbs when the caller passes a strided view.
+            gpu, zero = _get_engine().trim(value.copy())
         else:
             sign = -1 if value < 0 else 1
             gpu, zero = int_to_gpu(value), value == 0
@@ -94,7 +102,7 @@ class TabaiInt:
         sign = "-" if self._sign < 0 else ""
         return f"TabaiInt({sign}0x{head:x}...{tail:016x}, {bits} bits)"
 
-    # Unary operators do not copy the magnitude: nothing writes to it after construction.
+    # Only internally owned magnitudes are shared. Operations never write to them.
     def __neg__(self) -> TabaiInt:
         return self._from_trimmed(self._gpu, self._is_zero(), -self._sign)
 
