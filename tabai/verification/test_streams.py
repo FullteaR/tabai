@@ -84,3 +84,19 @@ def test_array_reuse_after_construction_has_no_race(monkeypatch, tmp_path):
     result = run_tlc(tmp_path, "MC.tla", "MC.cfg", "GpuStreams")
     assert result.kind == "ok", result.output[-3000:]
     assert observed == 7 + (3 << 32)
+
+
+def test_gcd_result_is_independent_across_streams(tmp_path):
+    from tabai_gpu import TabaiInt, gcd, is_coprime
+
+    fake_cupy.reset()
+    a, b = TabaiInt(-15), TabaiInt(0)
+    result = gcd(a, b)
+    with fake_cupy.cuda.Stream(non_blocking=True):
+        a._gpu.fill(1)
+        assert is_coprime(a, b)
+    assert result.to_cpu() == 15
+    (tmp_path / "MC.tla").write_text(program_module("MC", fake_cupy.recorder.events))
+    (tmp_path / "MC.cfg").write_text(CONFIG)
+    checked = run_tlc(tmp_path, "MC.tla", "MC.cfg", "GpuStreams")
+    assert checked.kind == "ok", checked.output[-3000:]

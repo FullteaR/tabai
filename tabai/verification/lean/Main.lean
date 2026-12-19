@@ -60,6 +60,7 @@ def answer : List String → String
   | ["int_mul", x, y] => toString (x.toInt! * y.toInt!)
   | ["int_neg", x] => toString (-x.toInt!)
   | ["int_abs", x] => toString x.toInt!.natAbs
+  | ["gcd_value", x, y, gpu] => toString (gcdValue x.toInt! y.toInt! (gpu = "1"))
   | ["int_sign", x] => toString x.toInt!.sign
   | ["int_divmod", x, y] =>
     match Signed.divmod x.toInt! y.toInt! with
